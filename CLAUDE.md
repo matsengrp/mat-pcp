@@ -101,14 +101,14 @@ one-key `clade_subsamples` overlay layered on top of a config with a second
 
 ```bash
 # Run with pixi (recommended) -- both production trees
-pixi run snakemake -j 32 --use-conda \
+pixi run snakemake -j 32 --resources mem_mb=600000 --use-conda \
   --configfile config/config.yaml
 
 # Dry run
 pixi run snakemake -n --configfile config/config.yaml
 
 # Run specific target (per-tree output path; VERSION is currently v12)
-pixi run snakemake -j 32 --use-conda \
+pixi run snakemake -j 32 --resources mem_mb=600000 --use-conda \
   --configfile config/config.yaml \
   results/public_2026-08-06_v12/aamut_fitness/all_aamut_fitness.csv
 
@@ -120,6 +120,22 @@ pixi run snakemake --delete-all-output \
 `-j 32` rather than `-j 4`: every rule that measured single-threaded now
 declares `threads: 1` (pattern 16), so concurrency is what the run is bounded
 by.
+
+**`--resources mem_mb=600000` is not optional at `-j 32`, and omitting it
+OOM-kills the run.** `mem_mb` is enforced only when the run is given a budget
+for it, so without the flag the *only* throttle is `threads` -- and `threads: 1`
+lets 32 `mat_clade_subset` jobs run at once, each holding ~25 GB because
+`matUtils extract -s` loads the whole MAT before pruning. That is ~800 GB
+against a 995 GB box that is **shared with other users**. Measured: the
+2026-09-03 gisaid rebuild died at 629 of 4,422 steps without it, and resumed
+cleanly with it at exactly 600000/28000 = 21 concurrent jobs and 370-382 GB
+resident. The makespan does not pay for the ceiling -- that stage is 3.3 of the
+run's 56.7 job-hours and `chronumental` is the critical path either way (pattern
+16). **600000 is this machine's number, not a portable constant**: size it from
+`free -g` leaving headroom for other users, and note the largest single
+declaration a job can request is `extract_pcps_by_clade`'s
+`max(6000, 300 x input.size_mb) x attempt`, ~154 GB on a retry -- a budget below
+that makes the job unschedulable rather than slow.
 
 ### Testing
 ```bash
@@ -508,10 +524,18 @@ mat-pcp/
     on `founder_id` with no clade to dispatch on, and a per-window date label is
     wrong exactly across the transition.
 
-    **No shipped config is two-era, so CI cannot check the dispatch.** Every
-    config resolves to one era, on which the whole path reduces to v9's pooled
-    fit — a pipeline run cannot tell whether the `curated_{era}` inputs are read,
-    matched to the right era, or dispatched through `era_for_clade` at all.
+    **No config any automated run uses is two-era, so CI cannot check the
+    dispatch.** `config_test_data.yaml`'s `max_clades: 3` gives 19A/19B/20A, all
+    pre-Omicron, on which the whole path reduces to v9's pooled fit — a CI run
+    cannot tell whether the `curated_{era}` inputs are read, matched to the right
+    era, or dispatched through `era_for_clade` at all. **The production config is
+    two-era and always has been**, which an earlier wording here denied by
+    claiming *every* shipped config resolves to one era: `glm/era_fit_summary.csv`
+    on the v12 gisaid tree reads pre_omicron 21 clades and omicron 35, both
+    `fitted=True`. So the dispatch is live on every released tree while its only
+    coverage is a unit test — `validate_test.py::validate_era_rate_tables` is the
+    end-to-end counterpart and runs on test data. The conclusion below is
+    unchanged; only its premise narrows.
     `tests/test_era_rate_dispatch.py` is therefore the only two-era coverage, and
     it **execs the real `curate_counts.py` and the real
     `expected_counts_by_clade.py`** against two constructed eras whose G→T rates
@@ -1310,7 +1334,9 @@ mat-pcp/
 
     *`mem_mb` is the same bug in the other dimension, and there it runs both
     ways.* Under the local executor with no `--resources` ceiling it is inert,
-    which is exactly why it drifts. The declaration is therefore a **record of
+    which is exactly why it drifts -- and the inertness has now actually bitten,
+    so it is no longer a hazard stated in the future tense; see the sub-paragraph
+    after next. The declaration is therefore a **record of
     what the rule costs**, and the standard is that it match the measurement.
     Measured against `benchmarks/*.tsv` on the v12 gisaid tree, three rules were
     *under*-declared -- `extract_pcps_by_clade` at 8000 against a 77.3 GB peak,
@@ -1329,6 +1355,42 @@ mat-pcp/
     substitution is sound -- but "no production benchmark" and "this is the
     measured peak" cannot both be said of the same rule, and an earlier draft of
     this pattern said both.
+
+    *`threads: 1` armed the inert `mem_mb`, and the run it killed is the
+    evidence.* This pattern's own change is what made the declarations
+    load-bearing: `mat_clade_subset` holds ~25 GB whatever the clade's size,
+    because `matUtils extract -s` loads the whole MAT before pruning, so a
+    `-j 32` run held 8 of them (200 GB) at `threads: 4` and holds **32**
+    (~800 GB) at `threads: 1`, against a 995 GB box **shared with other users**.
+    The accurate `mem_mb=28000` could not intervene, because Snakemake enforces
+    a resource only when given a budget for it. The 2026-09-03 gisaid rebuild
+    therefore OOM-died at **629 of 4,422 steps** -- 25C, 24A and 20E -- and
+    resumed cleanly under `--resources mem_mb=600000` at exactly 600000/28000 =
+    **21** concurrent jobs, holding 370-382 GB. So `--resources mem_mb` is now
+    part of the documented production command, and the number is the machine's
+    rather than a constant: a budget under `extract_pcps_by_clade`'s worst
+    request (`max(6000, 300 * input.size_mb) * attempt`, ~154 GB on a retry)
+    makes that job unschedulable instead of slow. Note what the ceiling does
+    *not* cost -- `mat_clade_subset` is 3.3 of the run's 56.7 job-hours and
+    `chronumental` is the critical path either way, so capping it at 21 lanes
+    moves no makespan.
+
+    *An OOM kill is invisible from inside the pipeline, which is why the
+    diagnosis is arithmetic rather than a log.* The three jobs' stderr simply
+    stops after `Large sample input; building subtree by pruning all but N
+    samples` -- no traceback, no exit message -- and Snakemake reports
+    `Error in rule mat_clade_subset` without a cause, so the same signature reads
+    equally well as a `matUtils` bug. `dmesg` is unreadable as an ordinary user
+    and the process is gone before `free` can show the peak, so nothing
+    *attributes* it; what identifies it is concurrency x per-job footprint
+    against total RAM, computed after the fact. Two related facts about
+    recovering: a failed job's outputs **are** cleaned up, so resuming is safe
+    and the 629 completed steps are kept -- but a `kill -9` of Snakemake itself
+    is not, since it writes no `.snakemake/incomplete` marker and leaves a
+    truncated output the next run reads as complete (a 1.58 GB partial
+    `filtered_tree_raw.pb`, deleted by hand). Nothing in the repo records the
+    flag's necessity except the documented command, so a run started from any
+    other invocation reproduces the failure.
 
     *One rule cannot be recorded as a scalar at all.* `extract_pcps_by_clade`
     spans **160x** -- 482 MB median to 77.3 GB for ORF1a/21J -- because peak
@@ -1359,8 +1421,21 @@ mat-pcp/
     too**, so a run proving the floor proves nothing about the scaling. It was
     checked by temporarily lowering the floor to 1, where the three test clades
     yield three *distinct* values (227/228/230) that track their input sizes.
-    The 225 `_upto` pairs stay unverifiable in either direction because
-    `mat/cutoffs/*.pb` is `temp()`. `mat_clade_subset` is the opposite shape and stays scalar: it loads
+    The `_upto` pairs are verifiable after all: an earlier wording here said they
+    stayed unverifiable in either direction *because* `mat/cutoffs/*.pb` is
+    `temp()`, but this Snakefile declares **no `temp()` at all**, so those
+    subtrees persist. Measured on the v12 gisaid tree's ten-cutoff ladder, 653 of
+    the 2,100 cutoff jobs carry a `max_rss` (the rest report `NA`), **none** is
+    under-granted and 192 are floor-bound — so the census is 1,786 checkable
+    jobs, not 1,133, and the tail is measured rather than inferred from a twin:
+    the cutoff peak (ORF1a/21J at 2023-07-01, 77,493 MB) sits 146 MB above the
+    full-tree ORF1a/21J's 77,347 MB. What the absent `temp()` costs is disk that
+    nothing reclaims — 350 retained `.pb` files, 17 GB apparent / 8.9 GB
+    allocated — in the same shape as pattern 18's retired
+    `{gene}_codon_sites_to_mask.txt`: no rule owns them, so they go by hand. It is
+    also what made the cutoff ladder safely additive, so it is a property to
+    state rather than a bug to fix.
+    `mat_clade_subset` is the opposite shape and stays scalar: it loads
     the whole MAT before pruning, so its cost is a property of the input tree
     rather than of the clade, and 101 benchmarks span 23.9-25.6 GB.
 

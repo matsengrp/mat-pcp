@@ -46,10 +46,13 @@ trees:
     mat: "../mat-trees/2026-08-06-gisaid-and-public/gisaidAndPublic.2026-08-06.masked.pb.gz"
     metadata: "../mat-trees/2026-08-06-gisaid-and-public/gisaidAndPublic.2026-08-06.metadata.tsv.gz"
     max_leaf_date: "2026-08-06"
-  public_2026-08-06:
-    mat: "../mat-trees/2026-08-06-public/public-2026-08-06.all.masked.pb.gz"
-    metadata: "../mat-trees/2026-08-06-public/public-2026-08-06.metadata.tsv.gz"
-    max_leaf_date: "2026-08-06"
+  # [TRANSIENT 2026-09-03 REBUILD] public tree commented out for the gisaid-first v12 rebuild.
+  # RESTORE (uncomment lines below) before this file can be called the production
+  # config again: CLAUDE.md and README.md both state it carries TWO trees.
+#  public_2026-08-06:
+#    mat: "../mat-trees/2026-08-06-public/public-2026-08-06.all.masked.pb.gz"
+#    metadata: "../mat-trees/2026-08-06-public/public-2026-08-06.metadata.tsv.gz"
+#    max_leaf_date: "2026-08-06"
 
 # =============================================================================
 # Reference Genome Configuration
@@ -216,8 +219,20 @@ pcp_gene_to_fitness_gene:
 # `max_leaf_date` -- a cutoff past the tree's own horizon would silently reproduce the
 # full tree under a name claiming otherwise. A cutoff *equal* to `max_leaf_date` is
 # allowed and is the degenerate case: it must reproduce the full outputs byte-for-byte.
+# Semiannual ladder, 2021-01-01 .. 2025-07-01 (10 cutoffs), for the gisaid-first
+# v12 rebuild. Each cutoff rebuilds the whole six-gene PCP family under
+# `pcps/{gene}/upto_{cutoff}/`, so the `_upto` fan-out scales with this list.
 pcp_date_cutoffs:
+  - "2021-01-01"
+  - "2021-07-01"
+  - "2022-01-01"
+  - "2022-07-01"
   - "2023-01-01"
+  - "2023-07-01"
+  - "2024-01-01"
+  - "2024-07-01"
+  - "2025-01-01"
+  - "2025-07-01"
 
 # Drop a sample from a cutoff set when its chronumental *predicted* date lands
 # more than this many days after the cutoff (#149). Set to null to disable.

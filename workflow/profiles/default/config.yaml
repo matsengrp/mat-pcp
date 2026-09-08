@@ -1,1 +1,20 @@
 conda-frontend: conda
+
+# A backstop, not a fix. The 2026-09-04 cutoff ladder lost one
+# `extract_pcps_by_clade_upto` job (ORF1a/21J at 2024-01-01) to `SIGKILL: 9` at
+# 90% of a 5,067-step run; the retry succeeded in 11m49s at 77.4 GB, so without
+# this the whole run would have died on a transient kill. `extract_pcps_by_clade`'s
+# `mem_mb` lambda already scales with `attempt`, so a retry asks for more.
+#
+# What it is covering up: five `_upto` rules -- dasm_ready_pcps_all_clades,
+# curate_all_pcps_for_dasm, aggregate_filtered_branches, curate_pcps_for_dasm,
+# aggregate_clade_pcps -- declare no `mem_mb` at all, which under
+# `--resources mem_mb=N` is a reservation of ZERO. At the moment of that kill 30
+# such jobs were running invisibly to the ceiling beside 3 budgeted ones, and
+# curate_all_pcps_for_dasm alone peaks at 62.6 GB (n=44, p50 4.4 GB). Declaring
+# those five is the real fix; three of them need a `benchmark:` first.
+#
+# Cost of keeping it: a *deterministic* failure now burns three attempts, which
+# for chronumental (6h10m) is ~18 h, and it turns a misconfiguration into a slow
+# run rather than a loud one.
+retries: 2

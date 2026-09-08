@@ -1594,10 +1594,16 @@ rule extract_pcps_by_clade:
         # 5304 MB from an 8.4 MB subtree. A floor of 4000 therefore under-
         # granted 2 of 684 arm jobs while under-granting none of the full-tree
         # ones, which is exactly the population a root-only census cannot see.
-        # 6000 gives zero under-grants across all 1133 checkable jobs. The 225
-        # `_upto` pairs stay unverifiable because `mat/cutoffs/*.pb` is
-        # `temp()`; the peak among them (77347 MB) is within 17 MB of its
-        # verified full-tree twin.
+        # 6000 gives zero under-grants across all 1133 checkable jobs, and the
+        # `_upto` pairs are checkable too -- nothing in this Snakefile is
+        # `temp()`, so `mat/cutoffs/*.pb` persists and 653 of the 2100 cutoff
+        # jobs on the v12 gisaid tree carry a `max_rss`. None is under-granted
+        # and 192 are floor-bound, so the census is 1786 jobs rather than 1133.
+        # Their peak (ORF1a/21J at 2023-07-01, 77493 MB) sits 146 MB above its
+        # full-tree twin. An earlier draft of this comment called those pairs
+        # unverifiable *because* the subtrees were `temp()`, which they never
+        # were; the cost of that is 350 retained `.pb` files (17 GB apparent,
+        # 8.9 GB allocated) that no rule owns and nothing cleans up.
         #
         # Like every other `mem_mb` here this is inert under the local executor
         # -- it records what the rule costs rather than limiting it.
@@ -1887,6 +1893,22 @@ rule samples_upto_cutoff:
         samples=os.path.join(OUTDIR, "mat/cutoffs/upto_{cutoff}/{clade}_samples.txt")
     params:
         max_days_past_cutoff=PCP_MAX_PREDICTED_DAYS_PAST_CUTOFF
+    resources:
+        # Measured 8.4 GB peak on the v12 gisaid tree (21J at 2024-07-01, 4.34 M
+        # samples), sampled from /proc at 3 s while the job ran alone. Declared at
+        # 12000 for the transient `pd.read_csv` overshoot on the 21.0 M-row
+        # `node_dates.tsv`, which the whole cost is: the clade's own sample list
+        # is small, so this does not scale with the clade.
+        #
+        # Declared at all because this rule previously declared nothing, which
+        # under `--resources mem_mb` means a reservation of ZERO -- so it filled
+        # every `-j` slot the budgeted rules left free and its footprint was
+        # invisible to the ceiling. That is the opposite of pattern 16's inert
+        # `mem_mb`: not an over-declaration nobody enforces, but an absent one
+        # that silently defeats the enforcement. The 2026-09-04 cutoff launch
+        # died at 73 of 5,142 steps with 21 `mat_clade_subset_upto` jobs
+        # (456 GB budgeted) running beside up to 11 unbudgeted jobs here.
+        mem_mb=12000
     log:
         os.path.join(OUTDIR, "log/samples_upto_{cutoff}_{clade}.log")
     conda:
@@ -1998,10 +2020,16 @@ rule extract_pcps_by_clade_upto:
         # 5304 MB from an 8.4 MB subtree. A floor of 4000 therefore under-
         # granted 2 of 684 arm jobs while under-granting none of the full-tree
         # ones, which is exactly the population a root-only census cannot see.
-        # 6000 gives zero under-grants across all 1133 checkable jobs. The 225
-        # `_upto` pairs stay unverifiable because `mat/cutoffs/*.pb` is
-        # `temp()`; the peak among them (77347 MB) is within 17 MB of its
-        # verified full-tree twin.
+        # 6000 gives zero under-grants across all 1133 checkable jobs, and the
+        # `_upto` pairs are checkable too -- nothing in this Snakefile is
+        # `temp()`, so `mat/cutoffs/*.pb` persists and 653 of the 2100 cutoff
+        # jobs on the v12 gisaid tree carry a `max_rss`. None is under-granted
+        # and 192 are floor-bound, so the census is 1786 jobs rather than 1133.
+        # Their peak (ORF1a/21J at 2023-07-01, 77493 MB) sits 146 MB above its
+        # full-tree twin. An earlier draft of this comment called those pairs
+        # unverifiable *because* the subtrees were `temp()`, which they never
+        # were; the cost of that is 350 retained `.pb` files (17 GB apparent,
+        # 8.9 GB allocated) that no rule owns and nothing cleans up.
         #
         # Like every other `mem_mb` here this is inert under the local executor
         # -- it records what the rule costs rather than limiting it.
