@@ -9,10 +9,15 @@ re-implements a script's logic and asserts against its own copy stays green
 while three separate breaks of the shipped script ship.
 
 **What a pipeline run cannot check, and this file therefore must.** The CI arms
-do cover the two things a run can see: ``config_test_data.yaml``'s ``2020-06-01``
-arm drops 19A below ``min_clade_size``, and its ``2022-06-01`` arm is degenerate
+do cover the two things a run can see: ``config_test_data.yaml``'s ``2021-06-01``
+arm truncates 19B to 4 of its 5 samples, and its ``2022-06-01`` arm is degenerate
 and byte-compared against the full tree by
-``validate_test.py::validate_cutoff_pcps``. What no run reaches is the
+``validate_test.py::validate_cutoff_pcps``. The truncating arm was ``2020-06-01``
+until #163, where it also dropped 19A below ``min_clade_size`` -- which a run can
+no longer see, because dropping any clade on this tree drops the reference clade
+first and a cutoff without it cannot be annotated. The skip itself is still
+driven below, at ``min_clade_size=0`` against a fixture carrying a 0-sample and a
+1-sample clade. What no run reaches is the
 *boundary*: every test-data sample date is interior to both arms, so a cutoff
 comparison written ``<`` instead of ``<=`` would drop nothing observable, and the
 counts, the roster and the byte-equality would all still agree. Inclusivity is
