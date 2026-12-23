@@ -153,7 +153,19 @@ For each date in the per-tree config key `pcp_date_cutoffs`, the whole per-gene 
 | `pcps/{gene}/upto_{cutoff}/{clade}_pcps_dasm_ready.csv.gz`, `all_pcps_dasm_ready.csv.gz` | their full-tree counterparts |
 | `pcps/{gene}/upto_{cutoff}/*_dasm_filter_report.txt`, `*_dasm_filter_stats.json` | their full-tree counterparts |
 
-Supporting outputs: `mat/cutoffs/upto_{cutoff}/{clade}_samples.txt` (the sample list handed to `matUtils`), `mat/cutoffs/upto_{cutoff}/{clade}_tree.pb` (the truncated subtree), and `mat/clade_counts_by_cutoff.csv` (the checkpoint's per-(cutoff, clade) counts).
+Supporting outputs: `mat/clades/upto_{cutoff}/{clade}_samples.txt` (the sample list handed to `matUtils`), `mat/clades/upto_{cutoff}/{clade}_tree.pb` (the truncated subtree), and `mat/clade_counts_by_cutoff.csv` (the checkpoint's per-(cutoff, clade) counts). The sample list and the subtree sit under `mat/clades/` rather than a separate `mat/cutoffs/` tree because `mat/clades/{clade}_samples.txt` is the single input determining a clade's subtree: writing the restricted list there is all a cutoff adds, and `mat_clade_subset` then builds the subtree with no second rule (#163). Before v13 these were at `mat/cutoffs/upto_{cutoff}/`.
+
+**Mutation counts are recomputed per cutoff (#163).** Each of these is produced from the cutoff's own subtrees by the same rule body as its full-tree counterpart, reached through an optional `{cut_dir}` prefix:
+
+| Per-cutoff path | Full-tree counterpart |
+|---|---|
+| `mutations/upto_{cutoff}/{clade}_mutations.tsv`, `{clade}_sample_paths.tsv`, `{clade}_nt_mutations.csv` | their full-tree counterparts |
+| `mutation_counts/upto_{cutoff}/{clade}.csv`, `aggregated.csv` | `mutation_counts/{clade}.csv`, `aggregated.csv` |
+| `upto_{cutoff}/clade_founder_nts.csv` | `clade_founder_nts.csv` |
+| `upto_{cutoff}/counts_all.csv` | `counts_all.csv` |
+| `glm/upto_{cutoff}/annotated_counts.csv`, `clade_founder_annotated.csv` | their full-tree counterparts |
+
+The chain **stops at `annotate_counts`**. `curate_counts` and everything below it — the neutral model, the rates tables and the counts-based fitness — still read the full tree's `glm/annotated_counts.csv` at every cutoff. Closing that remaining leak is the work of #162's later issues, so a per-cutoff `glm/upto_{cutoff}/curated_counts.csv` does not exist and its absence is not a wiring fault.
 
 **The cutoff is inclusive.** A sample collected *on* the cutoff date is in the set — "at or before". The comparison is against the *coerced* `date` column of `mat/filtered_metadata.tsv.gz`, so a month-resolution value would be compared as the 15th; every shipped config lists `MONTH`/`YEAR` in `invalid_date_resolutions`, so in practice every retained sample is day-resolution.
 
