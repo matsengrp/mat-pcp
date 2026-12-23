@@ -68,9 +68,10 @@ CUTOFF_DIR_PREFIX = "upto_"
 # rather than by two rule bodies staying in sync (#163).
 #
 # Disjoint from ``ARM_DIR_PATTERN`` by prefix (``upto_`` against ``cap_``), so
-# the two may sit adjacent in one path and still parse uniquely. Kept here
-# rather than in the Snakefile so the tests and the scripts agree with the DAG
-# on what a cutoff path looks like.
+# the two may sit adjacent in one path and still parse uniquely. Kept beside
+# ``CUTOFF_PATTERN`` and ``CUTOFF_DIR_PREFIX``, which it is built from, so the
+# directory name and the wildcard that matches it cannot drift apart. Only the
+# Snakefile reads it today.
 CUT_DIR_PATTERN = rf"|{CUTOFF_DIR_PREFIX}{CUTOFF_PATTERN}/"
 
 # A clade with fewer than two samples at a cutoff is not a small clade -- it is a

@@ -1,6 +1,5 @@
 """Top-level Snakemake file that runs the unified MAT pipeline."""
 
-import collections
 import os
 import re
 import pandas as pd
@@ -397,6 +396,15 @@ if PCP_MAX_PREDICTED_DAYS_PAST_CUTOFF is not None:
         )
 
 PCP_GENES = config["pcp_genes"]
+
+# The clade every other clade's codon and motif context is annotated against.
+# Module-level because three places need it to agree: ``clade_founder_fasta``
+# and ``annotate_counts`` pass it to their scripts, and ``path_clades`` refuses
+# a cutoff whose roster does not carry it (#163). Were it read three times from
+# ``config.get`` with its own default, a changed default would have to be
+# edited in three places and the guard could come to disagree with the rule it
+# is guarding.
+REFERENCE_CLADE = config.get("reference_clade", "19A")
 if not PCP_GENES:
     raise ValueError(
         "config 'pcp_genes' must be a non-empty list of gene symbols "
@@ -1223,13 +1231,14 @@ def per_clade_inputs(path_template, wildcards, extra_clades=()):
 
     Anything derived from a clade's **subtree** instead uses
     ``per_unit_clade_inputs``: a non-unit clade was never thinned, so it has no
-    arm subtree and requesting one would send it through the sampler.
+    arm subtree and requesting one would send it through the sampler. That is
+    also the helper that expands ``{cut_dir}``; a cutoff reaches this one only
+    through a template with no prefixes at all (``CLADE_FOUNDER_FASTA``), where
+    all it changes is *which clades* the fan-out spans (#163).
     """
     kwargs = {}
     if "{arm_dir}" in path_template:
         kwargs["arm_dir"] = arm_dir_of(wildcards)
-    if "{cut_dir}" in path_template:
-        kwargs["cut_dir"] = cut_dir_of(wildcards)
     return expand(
         path_template,
         tree=wildcards.tree,
@@ -1333,8 +1342,7 @@ def path_clades(wildcards):
             f"checkpoints, so there is no defined roster for the combination."
         )
     clades = clades_w_adequate_counts_upto(wildcards, cutoff)
-    reference_clade = config.get("reference_clade", "19A")
-    if reference_clade not in clades:
+    if REFERENCE_CLADE not in clades:
         # Raised here, as the cutoff's fan-out resolves, rather than left to
         # ``annotate_counts`` -- which is where it would otherwise surface,
         # after every subtree, translation and count table for the cutoff has
@@ -1357,7 +1365,7 @@ def path_clades(wildcards):
         # left out of #163 rather than changed untested.
         raise ValueError(
             f"Cutoff {cutoff!r} keeps {len(clades)} clade(s) {clades} and the "
-            f"reference clade {reference_clade!r} is not among them, so its "
+            f"reference clade {REFERENCE_CLADE!r} is not among them, so its "
             f"counts cannot be annotated: annotate_counts takes ref_codon and "
             f"ref_motif from that clade's founder row. Either the cutoff "
             f"predates the reference clade's establishment and does not belong "
@@ -1376,12 +1384,8 @@ def _requested_clades_by_cutoff(wildcards):
     that verdict could not detect a fan-out which declined a clade the
     checkpoint approved -- the failure the file exists to expose (#137).
     """
-    # A plain namedtuple rather than ``type(wildcards)(...)``: Snakemake's
-    # Wildcards is built per rule with a fixed field set, so reconstructing it
-    # with a different one raises.
-    fake = collections.namedtuple("CutoffWildcards", ["tree", "cutoff"])
     return {
-        cutoff: clades_w_adequate_counts_upto(fake(wildcards.tree, cutoff))
+        cutoff: clades_w_adequate_counts_upto(wildcards, cutoff)
         for cutoff in cutoffs_for_tree(wildcards.tree)
     }
 
@@ -1546,29 +1550,27 @@ def per_unit_clade_inputs(path_template, wildcards):
     - requesting an arm path for a non-unit clade would route it through
       ``subsample_clade_samples`` and thin a clade the config never named.
     """
+    # Resolved first, because it is what refuses a path carrying both an arm
+    # and a cutoff prefix; ``arm_unit_of`` below would otherwise reach such a
+    # path first and raise ``KeyError`` on the cutoff prefix instead.
+    clades = path_clades(wildcards)
     cut_dir = cut_dir_of(wildcards)
-    if cut_dir:
-        # A cutoff has no unit: it truncates *every* clade it keeps, so every
-        # clade in its roster has its own subtree and none of the full tree's
-        # per-clade files may be read through. The arm branch's read-through is
-        # a correctness guarantee there and would be the leak the EPIC exists
-        # to close here (#163).
-        return [
-            path_template.format(
-                tree=wildcards.tree, arm_dir="", cut_dir=cut_dir, clade=clade
-            )
-            for clade in path_clades(wildcards)
-        ]
     arm_dir = arm_dir_of(wildcards)
     unit = arm_unit_of(wildcards, arm_dir.rstrip("/")) if arm_dir else set()
     return [
         path_template.format(
             tree=wildcards.tree,
+            # A cutoff needs no case of its own: it has no unit, so ``unit`` is
+            # empty and every clade takes the empty arm prefix. That is the
+            # intended semantics rather than a coincidence -- a cutoff
+            # truncates *every* clade it keeps, so none of the full tree's
+            # per-clade files may be read through, where on the arm path that
+            # read-through is the correctness guarantee (#151, #163).
             arm_dir=arm_dir if clade in unit else "",
-            cut_dir="",
+            cut_dir=cut_dir,
             clade=clade,
         )
-        for clade in path_clades(wildcards)
+        for clade in clades
     ]
 
 
@@ -1738,7 +1740,9 @@ rule extract_pcps_by_clade:
         # ones, which is exactly the population a root-only census cannot see.
         # 6000 gives zero under-grants across all 1133 checkable jobs, and the
         # `_upto` pairs are checkable too -- nothing in this Snakefile is
-        # `temp()`, so `mat/cutoffs/*.pb` persists and 653 of the 2100 cutoff
+        # `temp()`, so the cutoff subtrees persist (they were `mat/cutoffs/*.pb`
+        # when this was measured on v12; #163 moved them to
+        # `mat/clades/upto_*/`) and 653 of the 2100 cutoff
         # jobs on the v12 gisaid tree carry a `max_rss`. None is under-granted
         # and 192 are floor-bound, so the census is 1786 jobs rather than 1133.
         # Their peak (ORF1a/21J at 2023-07-01, 77493 MB) sits 146 MB above its
@@ -2124,7 +2128,9 @@ rule extract_pcps_by_clade_upto:
         # ones, which is exactly the population a root-only census cannot see.
         # 6000 gives zero under-grants across all 1133 checkable jobs, and the
         # `_upto` pairs are checkable too -- nothing in this Snakefile is
-        # `temp()`, so `mat/cutoffs/*.pb` persists and 653 of the 2100 cutoff
+        # `temp()`, so the cutoff subtrees persist (they were `mat/cutoffs/*.pb`
+        # when this was measured on v12; #163 moved them to
+        # `mat/clades/upto_*/`) and 653 of the 2100 cutoff
         # jobs on the v12 gisaid tree carry a `max_rss`. None is under-granted
         # and 192 are floor-bound, so the census is 1786 jobs rather than 1133.
         # Their peak (ORF1a/21J at 2023-07-01, 77493 MB) sits 146 MB above its
@@ -2447,7 +2453,7 @@ rule clade_founder_fasta:
         fasta=CLADE_FOUNDER_FASTA
     params:
         roemer_nextstrain_to_pango=config.get("roemer_nextstrain_to_pango", {}),
-        reference_clade=config.get("reference_clade", "19A"),
+        reference_clade=REFERENCE_CLADE,
         allow_reference_identical_founders=config.get(
             "allow_reference_identical_founders", []
         )
@@ -2715,7 +2721,7 @@ rule annotate_counts:
         counts_csv=os.path.join(OUTDIR, "glm/{arm_dir}{cut_dir}annotated_counts.csv"),
         founder_csv=os.path.join(OUTDIR, "glm/{arm_dir}{cut_dir}clade_founder_annotated.csv")
     params:
-        reference_clade=config.get("reference_clade", "19A"),
+        reference_clade=REFERENCE_CLADE,
         lightswitch_boundaries=config.get("glm_lightswitch_boundaries", {
             "CT": 13467, "AT": 21562, "CG": 21562, "GC": 21562
         })
