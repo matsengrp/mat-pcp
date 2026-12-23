@@ -108,7 +108,7 @@ pixi run snakemake -j 4 --use-conda --configfile config/config.yaml \
 | 1b. Node Dating & Sliding Windows | Date every node with chronumental (QC-gated), then bucket branch mutations into sliding time windows over the full dated tree and compute per-window expected counts + `delta_fitness_ratio` (EPIC [#115](https://github.com/matsengrp/mat-pcp/issues/115)) | `mat/node_dates.tsv`, `windows/subtree_counts.csv`, `windows/fitness_trajectory.csv` |
 | 2. Clade Processing & PCPs | Identify clades, extract clade subtrees, and emit curated PCPs in one pass (identical-slice branches are dropped during extraction), fanned over each protein in `pcp_genes`. DASM-training-ready siblings are emitted alongside. | `clade_counts.csv`, `clades/{clade}_tree.pb`, `pcps/{gene}/{clade}_pcps.csv.gz`, `pcps/{gene}/all_pcps.csv.gz`, `pcps/{gene}/{clade}_pcps_dasm_ready.csv.gz`, `pcps/{gene}/all_pcps_dasm_ready.csv.gz`, `pcps/{gene}/pcp_curation_report.txt` |
 | 3a. Clade Founders | Download and process clade founder sequences (whole-genome + one gene-sliced founder per protein in `pcp_genes`) | `clade_founders/{clade}.fa`, `clade_founders/{gene}/{clade}.fa`, `clade_founder_nts.csv` |
-| 3b. Mutation Counting | Translate mutations, count per-clade mutations (harmonized with PCP filtering) | `mutations/{clade}_mutations.tsv`, `mutation_counts/aggregated.csv` |
+| 3b. Mutation Counting | Translate mutations, count per-clade mutations (harmonized with PCP filtering); since v13 also per date cutoff | `mutations/{clade}_mutations.tsv`, `mutation_counts/aggregated.csv`, and the same under `upto_{cutoff}/` |
 | 4. Unified Count Table | Enumerate all possible mutations, join actual counts, compute masking flags once | `counts_all.csv` |
 | 5. GLM Annotation | Annotate counts with RNA structure and sequence context | `glm/annotated_counts.csv`, `glm/curated_counts.csv` |
 | 6. Rate Estimation | Estimate neutral mutation rates via GLM, pooled **and once per era** (#137) | `glm/master_table.csv`, `rates_table.csv`, `glm/master_table_{era}.csv`, `rates_table_{era}.csv`, `glm/era_fit_summary.csv` |
@@ -141,6 +141,7 @@ pixi run snakemake -j 4 --use-conda --configfile config/config.yaml \
 | `pcps/{gene}/censored_mutations.csv` | Per-clade, per-nucleotide censor table for DASM training (v11+, #144), with a `censored_mutations.clades.txt` clade roster alongside. Carries the clade-specific UShER masks `masked_nt_sites.csv` does not; a training run applies **both** |
 | `pcps/{gene}/masked_nt_sites.csv` | The **clade-independent** mask at nucleotide granularity (v12+, [#153](https://github.com/matsengrp/mat-pcp/issues/153)): one row per `(nt_index, reason)` over the ProblematicSites VCF, `sites_to_exclude` and `site_include_range`. The other half of the censor table's coordinate contract, and since [#158](https://github.com/matsengrp/mat-pcp/issues/158) what the DASM-ready drop filter reads. It replaced `{gene}_codon_sites_to_mask.txt`, which was this same mask widened to codons — a 2.85x over-mask on the v12 production genes |
 | `pcps/{gene}/upto_{cutoff}/…` | The whole per-gene PCP family rebuilt from the subtree of samples collected at or before `{cutoff}` (v12+, [#149](https://github.com/matsengrp/mat-pcp/issues/149)). Filenames match the full-tree ones, so a consumer just points at a different root. Re-extracted, **not** a row filter — `matUtils` collapses unifurcations and merges their mutations, so a cutoff table is not a subset of the full one |
+| `mutations/upto_{cutoff}/…`, `mutation_counts/upto_{cutoff}/…`, `upto_{cutoff}/counts_all.csv`, `upto_{cutoff}/clade_founder_nts.csv`, `glm/upto_{cutoff}/…` | Mutation counts recomputed from that same subtree (v13+, [#163](https://github.com/matsengrp/mat-pcp/issues/163)), so a model trained at `{cutoff}` is no longer scored against counts derived from later sequences. `upto_{cutoff}` is an *optional* path segment inserted before the basename and the rules are the full tree's, which is what makes the degenerate cutoff byte-identical by construction. The chain **stops at** `glm/upto_{cutoff}/annotated_counts.csv`: `curated_counts`, the rates tables and the counts-based fitness still read the full tree's, so no per-cutoff `curated_counts.csv` exists and its absence is not a fault |
 | `{arm}/…`, `pcps/{gene}/{arm}/…`, `aamut_fitness/{arm}/…` | The per-clade counts **and** PCP families rebuilt from subtrees re-extracted at reduced sampling depth (v12+, [#151](https://github.com/matsengrp/mat-pcp/issues/151)). An arm is named `cap_{max_samples}_{seed}` and thins every clade above `max_samples` down to it. `{arm}` is an *optional* path segment inserted before the basename, so filenames match the full-tree ones. Only the thinned clades get arm files; every other clade's per-clade files are the full tree's, read in place |
 | `pcps/cutoff_summary.csv` | The cutoff roster: one row per (cutoff, clade) **including the pairs that were not built**, so a clade skipped for being below `min_clade_size` at that date is distinguishable from a wiring mistake (v12+) |
 | `fitness/expected_counts_by_clade.csv` | GLM-expected counts per clade (`expected_count`) |
@@ -318,7 +319,7 @@ See `config/config.yaml` for all configuration options. Key parameters are organ
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `pcp_date_cutoffs` | List of `YYYY-MM-DD` dates. For each, the whole per-gene PCP family is rebuilt under `pcps/{gene}/upto_{cutoff}/` from the samples collected at or before it ([#149](https://github.com/matsengrp/mat-pcp/issues/149)). Per-tree overridable, like `max_leaf_date`. Each entry must postdate `min_leaf_date` and must not exceed the tree's `max_leaf_date`; a cutoff *equal* to `max_leaf_date` is the degenerate case and reproduces the full tree byte-for-byte | `[]` |
+| `pcp_date_cutoffs` | List of `YYYY-MM-DD` dates. For each, the whole per-gene PCP family is rebuilt under `pcps/{gene}/upto_{cutoff}/` from the samples collected at or before it ([#149](https://github.com/matsengrp/mat-pcp/issues/149)), and since v13 the mutation counts are recomputed from the same subtrees ([#163](https://github.com/matsengrp/mat-pcp/issues/163)). A cutoff whose clade roster does not include `reference_clade` is rejected as the fan-out resolves, because `annotate_counts` reads `ref_codon`/`ref_motif` off that clade's founder row. Per-tree overridable, like `max_leaf_date`. Each entry must postdate `min_leaf_date` and must not exceed the tree's `max_leaf_date`; a cutoff *equal* to `max_leaf_date` is the degenerate case and reproduces the full tree byte-for-byte | `[]` |
 | `pcp_max_predicted_days_past_cutoff` | Drop a sample from a cutoff set when its chronumental predicted date lands more than this many days after that cutoff ([#149](https://github.com/matsengrp/mat-pcp/issues/149)). Some metadata `date` values are wrong by years, so the `date` column alone admits post-cutoff genomes. The tolerance is non-zero because the predicted date is fitted (median \|predicted − reported\| is 10 days on the production trees, p95 35–37); at 30 it removes 0.011% / 0.018% of leaves. Set to `null` to disable. Applies to the cutoff path only | `30` |
 
 ### Analysis Notebook
@@ -598,9 +599,10 @@ Results are organized in the output directory:
 results/
 ├── mat/
 │   ├── clades/                    # Per-clade subtrees and sample lists
-│   ├── cutoffs/upto_{cutoff}/     # Date-truncated per-clade subtrees + sample lists (v12+)
 │   │   ├── {clade}_tree.pb        # Clade-specific MAT subtree
-│   │   └── {clade}_samples.txt    # Sample names in each clade
+│   │   ├── {clade}_samples.txt    # Sample names in each clade
+│   │   └── upto_{cutoff}/         # The same two, samples collected <= {cutoff} (v13+, #163;
+│   │                              #   these were under mat/cutoffs/ in v12)
 │   ├── mat_tree.pb.gz             # Symlink to input MAT
 │   ├── metadata.tsv.gz            # Symlink to input metadata
 │   ├── filtered_metadata.tsv.gz   # QC-filtered metadata
@@ -648,13 +650,19 @@ results/
 ├── mutations/
 │   ├── {clade}_mutations.tsv      # Translated mutations (matUtils)
 │   ├── {clade}_sample_paths.tsv   # Sample mutation paths
-│   └── {clade}_nt_mutations.csv   # Nucleotide mutation counts
+│   ├── {clade}_nt_mutations.csv   # Nucleotide mutation counts
+│   └── upto_{cutoff}/             # The same three, from the cutoff's subtrees (v13+, #163)
 ├── mutation_counts/
 │   ├── {clade}.csv                # Per-clade mutation counts (raw, no masking)
-│   └── aggregated.csv             # Aggregated counts across clades (raw, no masking)
+│   ├── aggregated.csv             # Aggregated counts across clades (raw, no masking)
+│   └── upto_{cutoff}/             # The same two, from the cutoff's subtrees (v13+, #163)
 ├── counts_all.csv                 # Unified grid: all possible mutations + actual counts + masking flags
+├── upto_{cutoff}/                 # That grid and clade_founder_nts.csv per cutoff (v13+, #163)
 ├── glm/
 │   ├── annotated_counts.csv       # Counts with RNA structure context
+│   ├── upto_{cutoff}/             # annotated_counts.csv + clade_founder_annotated.csv per
+│   │                              #   cutoff (v13+, #163). The chain stops here: curated_counts
+│   │                              #   and everything below still read the full tree's
 │   ├── clade_founder_annotated.csv # Annotated clade founder data
 │   ├── curated_counts.csv         # Curated counts for GLM (all clades pooled)
 │   ├── curated_counts_{era}.csv   # Curated counts for one era's clades (v10+)

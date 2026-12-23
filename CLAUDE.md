@@ -781,7 +781,8 @@ mat-pcp/
     samples, so internal nodes that lose all but one child are collapsed and their
     mutations merged onto the surviving branch. A cutoff table is therefore not a
     subset of the full one, and this is measurable rather than theoretical: on the
-    test data's `2020-06-01` arm, **2 of 7** ORF1ab cutoff PCPs carry a
+    test data's `2020-06-01` arm (shipped through v12; #163 moved the
+    truncating arm to `2021-06-01`), **2 of 7** ORF1ab cutoff PCPs carry a
     (parent, child) pair occurring nowhere in the full table -- sample
     `MEX/SEARCH-3636-TIJ/2020` has parent `node_13` at branch length 1 in the full
     tree and parent `node_1` at branch length **4** at the cutoff. A row filter
@@ -1422,7 +1423,8 @@ mat-pcp/
     checked by temporarily lowering the floor to 1, where the three test clades
     yield three *distinct* values (227/228/230) that track their input sizes.
     The `_upto` pairs are verifiable after all: an earlier wording here said they
-    stayed unverifiable in either direction *because* `mat/cutoffs/*.pb` is
+    stayed unverifiable in either direction *because* `mat/cutoffs/*.pb` (the
+    path through v12; #163 moved these to `mat/clades/upto_*/`) is
     `temp()`, but this Snakefile declares **no `temp()` at all**, so those
     subtrees persist. Measured on the v12 gisaid tree's ten-cutoff ladder, 653 of
     the 2,100 cutoff jobs carry a `max_rss` (the rest report `NA`), **none** is

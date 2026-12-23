@@ -18,6 +18,44 @@ This file tracks changes to the mat-pcp pipeline outputs and schema that affect 
 
 ## Versions
 
+### v13 (in progress)
+
+**The reason for the bump is that mutation counts are now recomputed per date
+cutoff ([#163](https://github.com/matsengrp/mat-pcp/issues/163)), the first of
+three issues under EPIC [#162](https://github.com/matsengrp/mat-pcp/issues/162).**
+Until v12 a date cutoff truncated only the PCP corpus: counts, the neutral model
+and counts-based fitness were computed once on the full tree and reused at every
+cutoff, so a model trained at *T* was scored against quantities derived from
+sequences collected after *T*.
+
+This section is **not complete**. The neutral model (i2) and counts-based fitness
+(i3) are still computed once on the full tree. The git tag and the final
+schema sweep land when i3 does, following
+[#138](https://github.com/matsengrp/mat-pcp/issues/138); until then a v13 output
+tree carries per-cutoff counts and full-tree everything-below.
+
+#### Mutation counts per date cutoff (#163)
+
+New per-cutoff outputs, each produced by the same rule body as its full-tree
+counterpart, reached through an optional `upto_{cutoff}/` path segment:
+`mutations/upto_{cutoff}/`, `mutation_counts/upto_{cutoff}/`,
+`upto_{cutoff}/counts_all.csv`, `upto_{cutoff}/clade_founder_nts.csv` and
+`glm/upto_{cutoff}/annotated_counts.csv`. Because the rules are shared rather
+than duplicated, a cutoff at or past `max_leaf_date` reproduces the full tree's
+counts byte-for-byte by construction.
+
+**Moved**: a cutoff's per-clade sample lists and subtrees were at
+`mat/cutoffs/upto_{cutoff}/{clade}_samples.txt` and `{clade}_tree.pb` in v12;
+they are now at `mat/clades/upto_{cutoff}/`. A consumer reading the v12 paths
+must be repointed.
+
+**Rejected input**: a cutoff whose clade roster does not include
+`reference_clade` now fails as the fan-out resolves, naming the cutoff and its
+roster. `annotate_counts` takes `ref_codon`/`ref_motif` from that clade's
+founder row, so such a cutoff cannot be annotated. No production cutoff is
+affected -- 19A carries 11,152 samples at the public tree's earliest rung,
+2020-09-01.
+
 ### v12
 
 **The reason for the bump is `chronumental_kwargs: --variance_dates 30`
