@@ -136,17 +136,32 @@ pcp_gene_to_fitness_gene:
 
 # Date-cutoff PCP subtrees (#149). Two arms, both deliberately non-vacuous:
 #
-#   2020-06-01  truncating, and it exercises the skip-and-record path: 19A has 1
-#               sample at that date against `min_clade_size: 2` and is dropped, while
-#               19B (3) and 20A (6) survive. Without an arm that drops a clade, the
-#               roster in `pcps/cutoff_summary.csv` would never be asked to
-#               distinguish "no clade yet" from a wiring mistake.
+#   2021-06-01  truncating: 19B keeps 4 of its 5 samples (the fifth is 2021-06-29)
+#               while 19A keeps 2 of 2 and 20A 46 of 46. Every clade stays above
+#               `min_clade_size: 2`, which since #163 is required and not merely
+#               convenient -- `annotate_counts` reads ref_codon/ref_motif off the
+#               `reference_clade` founder row, so a cutoff whose roster drops 19A
+#               cannot be annotated and now fails by name as the fan-out resolves.
+#
+#               This arm was `2020-06-01` until #163. That date dropped 19A (1
+#               sample of 2) and so also exercised the skip-and-record path,
+#               distinguishing "no clade yet" from a wiring mistake in
+#               `pcps/cutoff_summary.csv`. The two cannot be had together on this
+#               tree: 19A has only 2 samples, so every threshold that drops any
+#               clade drops the reference clade first. The checkpoint logic behind
+#               the skip is still covered by `tests/test_pcp_date_cutoffs.py`, which
+#               drives the real checkpoint at `min_clade_size=0` against a fixture
+#               carrying both a 0-sample and a 1-sample clade; what is no longer
+#               covered end to end is the roster reconciliation in
+#               `validate_test.py::validate_cutoff_pcps` for an excluded clade.
 #   2022-06-01  equal to `max_leaf_date`, so it selects every sample and its outputs
-#               must be byte-identical to the full-tree ones. This is what makes "the
+#               must be byte-identical to the full-tree ones -- the PCP families and,
+#               since #163, the whole counting chain through
+#               `glm/upto_2022-06-01/annotated_counts.csv`. This is what makes "the
 #               cutoff machinery did not perturb the ordinary path" a measurement
 #               rather than an inspection (checked by validate_test.py).
 pcp_date_cutoffs:
-  - "2020-06-01"
+  - "2021-06-01"
   - "2022-06-01"
 
 # Clade-subsampling arms (#151). Two arms, neither vacuous.

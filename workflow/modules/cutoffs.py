@@ -58,6 +58,22 @@ import pandas as pd
 CUTOFF_PATTERN = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
 CUTOFF_DIR_PREFIX = "upto_"
 
+# Matches a cutoff directory *including* its trailing slash, or the empty string
+# for the full-tree path -- the same optional-prefix trick ``ARM_DIR_PATTERN``
+# plays for a subsampling arm, and for the same reason: Snakemake has no
+# optional path components, so this is what lets one rule body serve both the
+# full-tree path (``cut_dir=""``) and a cutoff's
+# (``cut_dir="upto_2023-01-01/"``). That shared body is what makes a cutoff at
+# or past ``max_leaf_date`` reproduce the full tree's counts *by construction*
+# rather than by two rule bodies staying in sync (#163).
+#
+# Disjoint from ``ARM_DIR_PATTERN`` by prefix (``upto_`` against ``cap_``), so
+# the two may sit adjacent in one path and still parse uniquely. Kept beside
+# ``CUTOFF_PATTERN`` and ``CUTOFF_DIR_PREFIX``, which it is built from, so the
+# directory name and the wildcard that matches it cannot drift apart. Only the
+# Snakefile reads it today.
+CUT_DIR_PATTERN = rf"|{CUTOFF_DIR_PREFIX}{CUTOFF_PATTERN}/"
+
 # A clade with fewer than two samples at a cutoff is not a small clade -- it is a
 # clade that cannot be made into a tree, so the configured ``min_clade_size`` is
 # *floored* here rather than trusted directly. Two separate failures sit below

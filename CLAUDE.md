@@ -16,7 +16,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 |-------|-------------|-----------|
 | 1-2 | Input Processing & Reference | `filter_metadata`, `filter_mat_tree`, `export_newick`, `chronumental`, `chronumental_qc` (tips **and** internal nodes, #139), `chronumental_rtt_plot` (#146), `window_subtree_counts`, `get_ref_fasta`, `ref_coding_sites` |
 | 3 | Clade Processing & PCPs | `get_clades` (checkpoint), `mat_clade_subset`, `extract_pcps_by_clade`, `censor_table` (per-clade DASM censor table, #144), `masked_nt_sites` (clade-independent nucleotide mask, #153; the DASM-ready drop filter's mask since #158), `curate_pcps_for_dasm` |
-| 3b | Date-Cutoff PCPs (#149) | `get_clades_by_cutoff` (checkpoint), `cutoff_pcp_summary`, `samples_upto_cutoff`, `mat_clade_subset_upto`, `extract_pcps_by_clade_upto`, `aggregate_clade_pcps_upto`, `aggregate_filtered_branches_upto`, `curate_pcps_for_dasm_upto`, `curate_all_pcps_for_dasm_upto`, `dasm_ready_pcps_all_clades_upto` |
+| 3b | Date-Cutoff PCPs and Counts (#149, #163) | `get_clades_by_cutoff` (checkpoint), `cutoff_pcp_summary`, `samples_upto_cutoff`, `extract_pcps_by_clade_upto`, `aggregate_clade_pcps_upto`, `aggregate_filtered_branches_upto`, `curate_pcps_for_dasm_upto`, `curate_all_pcps_for_dasm_upto`, `dasm_ready_pcps_all_clades_upto`; the counting chain from `mat_clade_subset` to `annotate_counts` is reached through the optional `{cut_dir}` prefix, exactly as an arm is reached through `{arm_dir}` |
 | 3c | Subsampling Arms (#151) | `subsample_clade_samples`, `subsample_correlations`; everything else an arm rebuilds is an existing rule reached through the optional `{arm_dir}` prefix |
 | 4 | Mutation Counting | `count_mutations_clade`, `aggregate_mutation_counts` |
 | 5 | Unified Count Table | `build_count_table` (full mutation grid + actual counts + masking flags, via `modules/masking.py`) |
@@ -781,7 +781,8 @@ mat-pcp/
     samples, so internal nodes that lose all but one child are collapsed and their
     mutations merged onto the surviving branch. A cutoff table is therefore not a
     subset of the full one, and this is measurable rather than theoretical: on the
-    test data's `2020-06-01` arm, **2 of 7** ORF1ab cutoff PCPs carry a
+    test data's `2020-06-01` arm (shipped through v12; #163 moved the
+    truncating arm to `2021-06-01`), **2 of 7** ORF1ab cutoff PCPs carry a
     (parent, child) pair occurring nowhere in the full table -- sample
     `MEX/SEARCH-3636-TIJ/2020` has parent `node_13` at branch length 1 in the full
     tree and parent `node_1` at branch length **4** at the cutoff. A row filter
@@ -845,7 +846,7 @@ mat-pcp/
     clade, and mutation-tests the floor by editing **`modules/cutoffs.py`**, not the
     script -- patching script text would report the floor as covered while the
     operator implementing it sat one file away. `validate_test.py::validate_cutoff_pcps`
-    also now treats a surviving `mat/cutoffs/{clade}_samples.txt` for an
+    also now treats a surviving `mat/clades/upto_{cutoff}/{clade}_samples.txt` for an
     `included=False` row as a stale intermediate, since checking only the PCP files
     left the excluded clades' subtrees invisible.
 
@@ -1422,7 +1423,8 @@ mat-pcp/
     checked by temporarily lowering the floor to 1, where the three test clades
     yield three *distinct* values (227/228/230) that track their input sizes.
     The `_upto` pairs are verifiable after all: an earlier wording here said they
-    stayed unverifiable in either direction *because* `mat/cutoffs/*.pb` is
+    stayed unverifiable in either direction *because* `mat/cutoffs/*.pb` (the
+    path through v12; #163 moved these to `mat/clades/upto_*/`) is
     `temp()`, but this Snakefile declares **no `temp()` at all**, so those
     subtrees persist. Measured on the v12 gisaid tree's ten-cutoff ladder, 653 of
     the 2,100 cutoff jobs carry a `max_rss` (the rest report `NA`), **none** is

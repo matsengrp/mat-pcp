@@ -1,6 +1,5 @@
 """Top-level Snakemake file that runs the unified MAT pipeline."""
 
-import collections
 import os
 import re
 import pandas as pd
@@ -279,6 +278,22 @@ wildcard_constraints:
     # The same thing without the slash, for the one rule whose output *is* an
     # arm path (``subsample_clade_samples``) and so has no empty case.
     arm=subsample_mod.ARM_PATTERN,
+    # A date cutoff as an **optional path prefix including its trailing slash**
+    # (#163), exactly as ``arm_dir`` is for an arm. It is what lets
+    # ``mat_clade_subset`` and the eight counting rules below serve both the
+    # full tree and every cutoff from one body, which is in turn what makes a
+    # cutoff at or past ``max_leaf_date`` reproduce the full-tree counts *by
+    # construction*. ``arm_dir`` and ``cut_dir`` are never both non-empty -- no
+    # cutoff is run as a subsampling arm -- and their patterns are disjoint by
+    # prefix, so the two adjacent optional prefixes parse uniquely.
+    #
+    # Note this does **not** widen ``arm_dir``. Letting ``{arm_dir}`` itself
+    # admit ``upto_{cutoff}/`` would make ``extract_pcps_by_clade`` output the
+    # byte-identical path to ``extract_pcps_by_clade_upto`` (and the same for
+    # five more ``_upto`` twins), which the ``ruleorder`` lines below do not
+    # break and which surfaces as ``AmbiguousRuleException`` on targets
+    # ``rule all`` already requests.
+    cut_dir=cutoffs_mod.CUT_DIR_PATTERN,
 
 
 # Disambiguate the aggregate rules from their per-clade counterparts. The
@@ -381,6 +396,15 @@ if PCP_MAX_PREDICTED_DAYS_PAST_CUTOFF is not None:
         )
 
 PCP_GENES = config["pcp_genes"]
+
+# The clade every other clade's codon and motif context is annotated against.
+# Module-level because three places need it to agree: ``clade_founder_fasta``
+# and ``annotate_counts`` pass it to their scripts, and ``path_clades`` refuses
+# a cutoff whose roster does not carry it (#163). Were it read three times from
+# ``config.get`` with its own default, a changed default would have to be
+# edited in three places and the guard could come to disagree with the rule it
+# is guarding.
+REFERENCE_CLADE = config.get("reference_clade", "19A")
 if not PCP_GENES:
     raise ValueError(
         "config 'pcp_genes' must be a non-empty list of gene symbols "
@@ -447,6 +471,16 @@ def cutoff_targets():
         targets.append(os.path.join(outdir, "pcps/cutoff_summary.csv"))
         for cutoff in cutoffs:
             subdir = cutoffs_mod.cutoff_dir(cutoff)
+            # The counting chain's last output (#163). Requested beside the PCP
+            # family rather than instead of it: both are what a time-``cutoff``
+            # observer could have produced, and a run that truncates only the
+            # corpus is the leak EPIC #162 exists to close. Note the two cost
+            # very differently -- on the v12 public run the PCP family was
+            # about 60 h of the total -- so a counts-only rebuild should name
+            # this path directly rather than invoke ``rule all``.
+            targets.append(
+                os.path.join(outdir, "glm", subdir, "annotated_counts.csv")
+            )
             for gene in PCP_GENES:
                 targets += [
                     os.path.join(outdir, "pcps", gene, subdir, name)
@@ -1197,7 +1231,10 @@ def per_clade_inputs(path_template, wildcards, extra_clades=()):
 
     Anything derived from a clade's **subtree** instead uses
     ``per_unit_clade_inputs``: a non-unit clade was never thinned, so it has no
-    arm subtree and requesting one would send it through the sampler.
+    arm subtree and requesting one would send it through the sampler. That is
+    also the helper that expands ``{cut_dir}``; a cutoff reaches this one only
+    through a template with no prefixes at all (``CLADE_FOUNDER_FASTA``), where
+    all it changes is *which clades* the fan-out spans (#163).
     """
     kwargs = {}
     if "{arm_dir}" in path_template:
@@ -1205,13 +1242,18 @@ def per_clade_inputs(path_template, wildcards, extra_clades=()):
     return expand(
         path_template,
         tree=wildcards.tree,
-        clade=arm_clades(wildcards) + list(extra_clades),
+        clade=path_clades(wildcards) + list(extra_clades),
         **kwargs,
     )
 
 
-def clades_w_adequate_counts_upto(wildcards):
+def clades_w_adequate_counts_upto(wildcards, cutoff=None):
     """This (tree, cutoff)'s clades, in the *full roster's* order.
+
+    ``cutoff`` is passed explicitly by the counting chain, whose rules carry the
+    cutoff as the optional ``{cut_dir}`` prefix rather than as a bare
+    ``{cutoff}`` wildcard; it defaults to ``wildcards.cutoff`` for the PCP
+    family, which carries one (#163).
 
     Order is not cosmetic. ``aggregate_clade_pcps`` concatenates its inputs in
     order, so the aggregate's row order follows this list -- and the degenerate
@@ -1226,12 +1268,13 @@ def clades_w_adequate_counts_upto(wildcards):
     ``max_clades`` here, so a cutoff can never process a clade the full tree
     does not.
     """
+    cutoff = wildcards.cutoff if cutoff is None else cutoff
     counts_csv = checkpoints.get_clades_by_cutoff.get(tree=wildcards.tree).output.counts
     counts = pd.read_csv(counts_csv)
-    arm = counts[counts["cutoff"].astype(str) == str(wildcards.cutoff)]
+    arm = counts[counts["cutoff"].astype(str) == str(cutoff)]
     if arm.empty:
         raise ValueError(
-            f"Cutoff {wildcards.cutoff!r} does not appear in {counts_csv}. The "
+            f"Cutoff {cutoff!r} does not appear in {counts_csv}. The "
             f"checkpoint was built against a different `pcp_date_cutoffs`; it "
             f"needs rebuilding."
         )
@@ -1249,6 +1292,89 @@ def per_clade_inputs_upto(path_template, wildcards):
     )
 
 
+def cut_dir_of(wildcards):
+    """This rule invocation's cutoff directory, ``""`` on the full-tree path."""
+    return getattr(wildcards, "cut_dir", "") or ""
+
+
+def cutoff_of(wildcards):
+    """The cutoff date in this invocation's ``cut_dir``, ``None`` if there is none.
+
+    The counting chain carries its cutoff as the optional ``{cut_dir}`` prefix,
+    not as a bare ``{cutoff}`` wildcard -- there is no such thing as an optional
+    wildcard, and the prefix is what lets one rule body serve the full tree too.
+    So the roster helpers recover the date from the prefix here rather than
+    reading ``wildcards.cutoff``, which those rules do not have.
+
+    ``CUT_DIR_PATTERN`` has already constrained the prefix to
+    ``upto_<strict ISO>/``, so this is a slice rather than a parse.
+    """
+    cut_dir = cut_dir_of(wildcards)
+    if not cut_dir:
+        return None
+    return cut_dir[len(cutoffs_mod.CUTOFF_DIR_PREFIX):].rstrip("/")
+
+
+def path_clades(wildcards):
+    """The clade roster for this (tree, arm_dir, cut_dir) invocation (#163).
+
+    One entry point for every fan-out on the shared counting chain, so a cutoff
+    and an arm cannot end up resolving their rosters through different code.
+    A cutoff routes through ``clades_w_adequate_counts_upto``, which filters the
+    full roster by the ``get_clades_by_cutoff`` checkpoint and re-applies
+    ``clades_to_exclude`` and ``max_clades``; everything else routes through
+    ``arm_clades`` exactly as before.
+
+    Routing matters more than it looks: ``arm_clades`` reaches ``arm_unit_of``
+    -> ``arm_units_for_tree(wc)[arm]``, which is keyed on ``SUBSAMPLE_ARMS`` and
+    raises ``KeyError`` on an ``upto_...`` prefix, and ``arm_spec`` raises
+    likewise. Sending a cutoff down that path fails loudly rather than
+    silently, but it fails.
+    """
+    cutoff = cutoff_of(wildcards)
+    if cutoff is None:
+        return arm_clades(wildcards)
+    if arm_dir_of(wildcards):
+        raise ValueError(
+            f"Path carries both an arm prefix {arm_dir_of(wildcards)!r} and a "
+            f"cutoff prefix {cut_dir_of(wildcards)!r}. No cutoff is run as a "
+            f"subsampling arm, and the two rosters are resolved by different "
+            f"checkpoints, so there is no defined roster for the combination."
+        )
+    clades = clades_w_adequate_counts_upto(wildcards, cutoff)
+    if REFERENCE_CLADE not in clades:
+        # Raised here, as the cutoff's fan-out resolves, rather than left to
+        # ``annotate_counts`` -- which is where it would otherwise surface,
+        # after every subtree, translation and count table for the cutoff has
+        # been built, and with a message advising a config edit that would be
+        # wrong (the full tree needs this reference clade; the cutoff is what
+        # is at fault). ``annotate_counts`` reads ``ref_codon``/``ref_motif``
+        # off the reference clade's founder row, and the founder table spans
+        # exactly this roster.
+        #
+        # A cutoff this early is not a meaningful cutoff: the reference clade
+        # is the one every other clade's context is annotated against, and on
+        # every production tree it is established long before the first rung
+        # (19A carries 11,152 samples at the public tree's 2020-09-01, the
+        # earliest of twelve). So this is a configuration error, not a state to
+        # skip and record.
+        #
+        # The same gap exists on the subsampling-arm path, where an arm that
+        # thinned the reference clade below ``min_clade_size`` would reach the
+        # identical failure; no shipped arm does, and widening this guard is
+        # left out of #163 rather than changed untested.
+        raise ValueError(
+            f"Cutoff {cutoff!r} keeps {len(clades)} clade(s) {clades} and the "
+            f"reference clade {REFERENCE_CLADE!r} is not among them, so its "
+            f"counts cannot be annotated: annotate_counts takes ref_codon and "
+            f"ref_motif from that clade's founder row. Either the cutoff "
+            f"predates the reference clade's establishment and does not belong "
+            f"in 'pcp_date_cutoffs', or 'reference_clade' names a clade this "
+            f"tree does not carry early."
+        )
+    return clades
+
+
 def _requested_clades_by_cutoff(wildcards):
     """``{cutoff: [clade, ...]}`` for every cutoff this tree carries.
 
@@ -1258,12 +1384,8 @@ def _requested_clades_by_cutoff(wildcards):
     that verdict could not detect a fan-out which declined a clade the
     checkpoint approved -- the failure the file exists to expose (#137).
     """
-    # A plain namedtuple rather than ``type(wildcards)(...)``: Snakemake's
-    # Wildcards is built per rule with a fixed field set, so reconstructing it
-    # with a different one raises.
-    fake = collections.namedtuple("CutoffWildcards", ["tree", "cutoff"])
     return {
-        cutoff: clades_w_adequate_counts_upto(fake(wildcards.tree, cutoff))
+        cutoff: clades_w_adequate_counts_upto(wildcards, cutoff)
         for cutoff in cutoffs_for_tree(wildcards.tree)
     }
 
@@ -1428,15 +1550,27 @@ def per_unit_clade_inputs(path_template, wildcards):
     - requesting an arm path for a non-unit clade would route it through
       ``subsample_clade_samples`` and thin a clade the config never named.
     """
+    # Resolved first, because it is what refuses a path carrying both an arm
+    # and a cutoff prefix; ``arm_unit_of`` below would otherwise reach such a
+    # path first and raise ``KeyError`` on the cutoff prefix instead.
+    clades = path_clades(wildcards)
+    cut_dir = cut_dir_of(wildcards)
     arm_dir = arm_dir_of(wildcards)
     unit = arm_unit_of(wildcards, arm_dir.rstrip("/")) if arm_dir else set()
     return [
         path_template.format(
             tree=wildcards.tree,
+            # A cutoff needs no case of its own: it has no unit, so ``unit`` is
+            # empty and every clade takes the empty arm prefix. That is the
+            # intended semantics rather than a coincidence -- a cutoff
+            # truncates *every* clade it keeps, so none of the full tree's
+            # per-clade files may be read through, where on the arm path that
+            # read-through is the correctness guarantee (#151, #163).
             arm_dir=arm_dir if clade in unit else "",
+            cut_dir=cut_dir,
             clade=clade,
         )
-        for clade in arm_clades(wildcards)
+        for clade in clades
     ]
 
 
@@ -1494,16 +1628,21 @@ rule samples_by_clade:
 
 
 rule mat_clade_subset:
-    """Extract mutation-annotated tree for a specific clade."""
+    """Extract the mutation-annotated subtree for one clade, arm, or cutoff.
+
+    Always extracted from the **whole** filtered tree, so the three cases differ
+    only in the sample list handed to ``matUtils extract -s``.
+    """
     input:
         tree=get_final_tree(),
-        # Not ``rules.samples_by_clade.output.samples``: with ``{arm_dir}``
-        # empty this *is* that path, and with it set the list comes from
-        # ``subsample_clade_samples`` instead. Naming the template rather than
-        # one producer is what lets a single rule serve both (#151).
-        samples=os.path.join(OUTDIR, "mat/clades/{arm_dir}{clade}_samples.txt")
+        # Not ``rules.samples_by_clade.output.samples``: with both prefixes
+        # empty this *is* that path; with ``{arm_dir}`` set the list comes from
+        # ``subsample_clade_samples``, and with ``{cut_dir}`` set from
+        # ``samples_upto_cutoff``. Naming the template rather than one producer
+        # is what lets a single rule serve all three (#151, #163).
+        samples=os.path.join(OUTDIR, "mat/clades/{arm_dir}{cut_dir}{clade}_samples.txt")
     output:
-        tree=os.path.join(OUTDIR, "mat/clades/{arm_dir}{clade}_tree.pb")
+        tree=os.path.join(OUTDIR, "mat/clades/{arm_dir}{cut_dir}{clade}_tree.pb")
     threads: get_threads("mat_clade_subset")
     resources:
         # Measured: 104 benchmarks on the v12 gisaid tree peak at 25.0 GB,
@@ -1522,10 +1661,10 @@ rule mat_clade_subset:
         mem_mb=28000,
         runtime=60
     benchmark:
-        os.path.join(OUTDIR, "benchmarks/{arm_dir}mat_clade_subset_{clade}.tsv")
+        os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}mat_clade_subset_{clade}.tsv")
     log:
-        stderr=os.path.join(OUTDIR, "log/{arm_dir}mat_clade_subset_{clade}.stderr"),
-        stdout=os.path.join(OUTDIR, "log/{arm_dir}mat_clade_subset_{clade}.stdout")
+        stderr=os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}mat_clade_subset_{clade}.stderr"),
+        stdout=os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}mat_clade_subset_{clade}.stdout")
     conda:
         "envs/usher.yml"
     shell:
@@ -1556,7 +1695,12 @@ rule extract_pcps_by_clade:
     `count_mutations_clade` to harmonize mutation counting).
     """
     input:
-        tree=rules.mat_clade_subset.output.tree,
+        # ``mat_clade_subset`` with ``cut_dir`` empty, spelled out rather than
+        # taken from ``rules.mat_clade_subset.output.tree``: this rule's own
+        # output carries no cutoff, so the wildcard could not be resolved from
+        # it. The date-truncated PCPs are ``extract_pcps_by_clade_upto``'s job
+        # and that rule names the cutoff path itself (#163).
+        tree=os.path.join(OUTDIR, "mat/clades/{arm_dir}{clade}_tree.pb"),
         gtf=rules.edit_ref_gtf.output.gtf,
         fasta=rules.get_ref_fasta.output.ref_fasta,
         clade_founder_fasta=CLADE_FOUNDER_FASTA,
@@ -1596,7 +1740,9 @@ rule extract_pcps_by_clade:
         # ones, which is exactly the population a root-only census cannot see.
         # 6000 gives zero under-grants across all 1133 checkable jobs, and the
         # `_upto` pairs are checkable too -- nothing in this Snakefile is
-        # `temp()`, so `mat/cutoffs/*.pb` persists and 653 of the 2100 cutoff
+        # `temp()`, so the cutoff subtrees persist (they were `mat/cutoffs/*.pb`
+        # when this was measured on v12; #163 moved them to
+        # `mat/clades/upto_*/`) and 653 of the 2100 cutoff
         # jobs on the v12 gisaid tree carry a `max_rss`. None is under-granted
         # and 192 are floor-bound, so the census is 1786 jobs rather than 1133.
         # Their peak (ORF1a/21J at 2023-07-01, 77493 MB) sits 146 MB above its
@@ -1890,7 +2036,18 @@ rule samples_upto_cutoff:
         metadata=rules.filter_metadata.output.filtered_metadata,
         node_dates=rules.chronumental.output.node_dates
     output:
-        samples=os.path.join(OUTDIR, "mat/cutoffs/upto_{cutoff}/{clade}_samples.txt")
+        # Written onto the ``mat/clades/`` hook that ``mat_clade_subset``
+        # already reads, not into a parallel ``mat/cutoffs/`` tree (#163).
+        # ``mat/clades/{clade}_samples.txt`` is the only input determining a
+        # clade's subtree, so a restricted sample list here is all a cutoff
+        # needs to add -- the subtree, the counting chain and the PCP family
+        # then follow through existing rules reached by the optional
+        # ``{cut_dir}`` prefix, and the two halves cannot drift apart because
+        # there is no second wiring (CLAUDE.md "the only input determining").
+        # Spelled with ``{cutoff}`` rather than ``{cut_dir}`` because this
+        # rule's output *is* a cutoff path and so has no empty case, exactly as
+        # ``subsample_clade_samples`` carries ``{arm}`` and not ``{arm_dir}``.
+        samples=os.path.join(OUTDIR, "mat/clades/upto_{cutoff}/{clade}_samples.txt")
     params:
         max_days_past_cutoff=PCP_MAX_PREDICTED_DAYS_PAST_CUTOFF
     resources:
@@ -1906,7 +2063,7 @@ rule samples_upto_cutoff:
         # invisible to the ceiling. That is the opposite of pattern 16's inert
         # `mem_mb`: not an over-declaration nobody enforces, but an absent one
         # that silently defeats the enforcement. The 2026-09-04 cutoff launch
-        # died at 73 of 5,142 steps with 21 `mat_clade_subset_upto` jobs
+        # died at 73 of 5,142 steps with 21 cutoff `mat_clade_subset` jobs
         # (456 GB budgeted) running beside up to 11 unbudgeted jobs here.
         mem_mb=12000
     log:
@@ -1915,62 +2072,6 @@ rule samples_upto_cutoff:
         "envs/default.yml"
     script:
         "scripts/samples_upto_cutoff.py"
-
-
-rule mat_clade_subset_upto:
-    """One clade's date-truncated subtree.
-
-    Extracted from the **whole** filtered tree, not from
-    ``mat/clades/{clade}_tree.pb``. Induced subtrees do compose, so the two
-    routes should agree -- but the clade tree is itself already an induction, and
-    resting a published output on that identity buys nothing here: the extraction
-    costs about a minute either way, and reading this rule should not require the
-    argument.
-    """
-    input:
-        tree=get_final_tree(),
-        samples=rules.samples_upto_cutoff.output.samples
-    output:
-        tree=os.path.join(OUTDIR, "mat/cutoffs/upto_{cutoff}/{clade}_tree.pb")
-    threads: get_threads("mat_clade_subset")
-    resources:
-        # Measured: 104 benchmarks on the v12 gisaid tree peak at 25.0 GB,
-        # median 23.3 GB, against a previous declaration of 8000. Like every
-        # other `mem_mb` here this is inert -- production uses the local
-        # executor with no `--resources` ceiling -- so it is a record of what
-        # the rule costs rather than a limit, kept accurate for the same reason
-        # as #146's chronumental correction: a number 3x under the real peak
-        # reads as measured when it is not, and would over-subscribe whoever
-        # first runs this under a scheduler that honours the request.
-        #
-        # The cost is a property of the *input tree*, not of how many samples
-        # the clade keeps: `matUtils extract -s` loads the whole MAT before
-        # pruning, and 21I at 8% of 21J's sample count measured slightly more.
-        # So it does not fall as the cap falls.
-        mem_mb=28000,
-        runtime=60
-    benchmark:
-        os.path.join(OUTDIR, "benchmarks/mat_clade_subset_upto_{cutoff}_{clade}.tsv")
-    log:
-        stderr=os.path.join(OUTDIR, "log/mat_clade_subset_upto_{cutoff}_{clade}.stderr"),
-        stdout=os.path.join(OUTDIR, "log/mat_clade_subset_upto_{cutoff}_{clade}.stdout")
-    conda:
-        "envs/usher.yml"
-    shell:
-        """
-        echo "Extracting {wildcards.clade} subtree up to {wildcards.cutoff}..." > {log.stdout}
-        echo "Sample count: $(wc -l < {input.samples})" >> {log.stdout}
-
-        (
-            matUtils extract \
-                -T {threads} \
-                -i {input.tree} \
-                -s {input.samples} \
-                -o {output.tree}
-        ) >> {log.stdout} 2>> {log.stderr}
-
-        echo "Cutoff subtree created: {output.tree}" >> {log.stdout}
-        """
 
 
 rule extract_pcps_by_clade_upto:
@@ -1982,7 +2083,12 @@ rule extract_pcps_by_clade_upto:
     defining mutations, not of which of its samples have been collected yet.
     """
     input:
-        tree=rules.mat_clade_subset_upto.output.tree,
+        # ``mat_clade_subset`` with ``cut_dir`` set. The rule that used to live
+        # here (``mat_clade_subset_upto``) ran the identical
+        # ``matUtils extract -s`` against the identical whole filtered tree,
+        # and became redundant once the cutoff's sample list moved onto the
+        # ``mat/clades/`` hook (#163).
+        tree=os.path.join(OUTDIR, "mat/clades/upto_{cutoff}/{clade}_tree.pb"),
         gtf=rules.edit_ref_gtf.output.gtf,
         fasta=rules.get_ref_fasta.output.ref_fasta,
         clade_founder_fasta=CLADE_FOUNDER_FASTA,
@@ -2022,7 +2128,9 @@ rule extract_pcps_by_clade_upto:
         # ones, which is exactly the population a root-only census cannot see.
         # 6000 gives zero under-grants across all 1133 checkable jobs, and the
         # `_upto` pairs are checkable too -- nothing in this Snakefile is
-        # `temp()`, so `mat/cutoffs/*.pb` persists and 653 of the 2100 cutoff
+        # `temp()`, so the cutoff subtrees persist (they were `mat/cutoffs/*.pb`
+        # when this was measured on v12; #163 moved them to
+        # `mat/clades/upto_*/`) and 653 of the 2100 cutoff
         # jobs on the v12 gisaid tree carry a `max_rss`. None is under-granted
         # and 192 are floor-bound, so the census is 1786 jobs rather than 1133.
         # Their peak (ORF1a/21J at 2023-07-01, 77493 MB) sits 146 MB above its
@@ -2345,7 +2453,7 @@ rule clade_founder_fasta:
         fasta=CLADE_FOUNDER_FASTA
     params:
         roemer_nextstrain_to_pango=config.get("roemer_nextstrain_to_pango", {}),
-        reference_clade=config.get("reference_clade", "19A"),
+        reference_clade=REFERENCE_CLADE,
         allow_reference_identical_founders=config.get(
             "allow_reference_identical_founders", []
         )
@@ -2434,9 +2542,11 @@ rule translate_mat:
         ref_fasta=rules.get_ref_fasta.output.ref_fasta,
         ref_gtf=rules.edit_ref_gtf.output.gtf
     output:
-        tsv=os.path.join(OUTDIR, "mutations/{arm_dir}{clade}_mutations.tsv")
+        tsv=os.path.join(OUTDIR, "mutations/{arm_dir}{cut_dir}{clade}_mutations.tsv")
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}translate_mat_{clade}.tsv")
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}translate_mat_{clade}.log")
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}translate_mat_{clade}.log")
     conda:
         "envs/usher.yml"
     shell:
@@ -2458,9 +2568,11 @@ rule mat_sample_paths:
     input:
         mat=rules.mat_clade_subset.output.tree
     output:
-        tsv=os.path.join(OUTDIR, "mutations/{arm_dir}{clade}_sample_paths.tsv")
+        tsv=os.path.join(OUTDIR, "mutations/{arm_dir}{cut_dir}{clade}_sample_paths.tsv")
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}mat_sample_paths_{clade}.tsv")
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}mat_sample_paths_{clade}.log")
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}mat_sample_paths_{clade}.log")
     conda:
         "envs/usher.yml"
     shell:
@@ -2476,9 +2588,11 @@ rule sample_path_to_nt_mutations:
     input:
         tsv=rules.mat_sample_paths.output.tsv
     output:
-        csv=os.path.join(OUTDIR, "mutations/{arm_dir}{clade}_nt_mutations.csv")
+        csv=os.path.join(OUTDIR, "mutations/{arm_dir}{cut_dir}{clade}_nt_mutations.csv")
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}sample_path_to_nt_mutations_{clade}.tsv")
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}sample_path_to_nt_mutations_{clade}.log")
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}sample_path_to_nt_mutations_{clade}.log")
     conda:
         "envs/default.yml"
     script:
@@ -2497,13 +2611,15 @@ rule count_mutations_clade:
         ref_fasta=rules.get_ref_fasta.output.ref_fasta,
         clade_founder_fasta=rules.clade_founder_fasta.output.fasta
     output:
-        csv=os.path.join(OUTDIR, "mutation_counts/{arm_dir}{clade}.csv")
+        csv=os.path.join(OUTDIR, "mutation_counts/{arm_dir}{cut_dir}{clade}.csv")
     params:
         max_nt_mutations=config["max_nt_mutations"],
         max_reversions_to_ref=config["max_reversions_to_ref"],
         max_reversions_to_clade_founder=config["max_reversions_to_clade_founder"]
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}count_mutations_{clade}.tsv")
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}count_mutations_{clade}.log")
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}count_mutations_{clade}.log")
     conda:
         "envs/default.yml"
     script:
@@ -2514,12 +2630,14 @@ rule aggregate_mutation_counts:
     """Aggregate mutation counts across all clades."""
     input:
         counts=lambda wc: per_unit_clade_inputs(
-            os.path.join(OUTDIR, "mutation_counts/{arm_dir}{clade}.csv"), wc
+            os.path.join(OUTDIR, "mutation_counts/{arm_dir}{cut_dir}{clade}.csv"), wc
         )
     output:
-        csv=os.path.join(OUTDIR, "mutation_counts/{arm_dir}aggregated.csv")
+        csv=os.path.join(OUTDIR, "mutation_counts/{arm_dir}{cut_dir}aggregated.csv")
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}aggregate_mutation_counts.tsv")
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}aggregate_mutation_counts.log")
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}aggregate_mutation_counts.log")
     conda:
         "envs/default.yml"
     script:
@@ -2544,9 +2662,11 @@ rule clade_founder_nts:
         # absent (#151).
         fastas=lambda wc: per_clade_inputs(CLADE_FOUNDER_FASTA, wc)
     output:
-        csv=os.path.join(OUTDIR, "{arm_dir}clade_founder_nts.csv")
+        csv=os.path.join(OUTDIR, "{arm_dir}{cut_dir}clade_founder_nts.csv")
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}clade_founder_nts.tsv")
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}clade_founder_nts.log")
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}clade_founder_nts.log")
     conda:
         "envs/default.yml"
     script:
@@ -2573,12 +2693,14 @@ rule build_count_table:
         site_mask=rules.get_site_mask.output.csv,
         usher_masked_sites=config["usher_masked_sites"]
     output:
-        csv=os.path.join(OUTDIR, "{arm_dir}counts_all.csv")
+        csv=os.path.join(OUTDIR, "{arm_dir}{cut_dir}counts_all.csv")
     params:
         sites_to_exclude=config.get("sites_to_exclude", []),
         site_include_range=config.get("site_include_range", {"start": 266, "end": 29674})
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}build_count_table.tsv")
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}build_count_table.log")
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}build_count_table.log")
     conda:
         "envs/default.yml"
     script:
@@ -2596,15 +2718,17 @@ rule annotate_counts:
         clade_founder=rules.clade_founder_nts.output.csv,
         rna_struct=config["rna_structure_data"]
     output:
-        counts_csv=os.path.join(OUTDIR, "glm/{arm_dir}annotated_counts.csv"),
-        founder_csv=os.path.join(OUTDIR, "glm/{arm_dir}clade_founder_annotated.csv")
+        counts_csv=os.path.join(OUTDIR, "glm/{arm_dir}{cut_dir}annotated_counts.csv"),
+        founder_csv=os.path.join(OUTDIR, "glm/{arm_dir}{cut_dir}clade_founder_annotated.csv")
     params:
-        reference_clade=config.get("reference_clade", "19A"),
+        reference_clade=REFERENCE_CLADE,
         lightswitch_boundaries=config.get("glm_lightswitch_boundaries", {
             "CT": 13467, "AT": 21562, "CG": 21562, "GC": 21562
         })
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}annotate_counts.tsv")
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}annotate_counts.log")
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}annotate_counts.log")
     conda:
         "envs/default.yml"
     script:
@@ -2980,7 +3104,13 @@ rule expected_counts_by_clade:
     """
     input:
         unpack(curated_counts_by_era_inputs),
-        counts=rules.annotate_counts.output.counts_csv,
+        # Spelled out rather than ``rules.annotate_counts.output.counts_csv``:
+        # that reference now carries ``{cut_dir}`` as well as ``{arm_dir}``,
+        # and this rule's output has no cutoff to resolve it from. The fitness
+        # path sits below the ``curate_counts`` cut, so it reads the full
+        # tree's annotated counts on the full-tree path and the arm's on an
+        # arm's -- per-cutoff fitness is i3's work, not this chain's (#163).
+        counts=os.path.join(OUTDIR, "glm/{arm_dir}annotated_counts.csv"),
     output:
         csv=os.path.join(OUTDIR, "fitness/{arm_dir}expected_counts_by_clade.csv")
     params:

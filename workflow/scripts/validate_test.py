@@ -1519,8 +1519,11 @@ def validate_cutoff_pcps(output_dir):
                 f"{row['n_samples_full']}, which is arithmetically impossible"
             )
 
+        # ``mat/clades/``, not ``mat/cutoffs/``: the cutoff's sample list moved
+        # onto the hook ``mat_clade_subset`` already reads, which is what let
+        # ``mat_clade_subset_upto`` be deleted (#163).
         samples_path = os.path.join(
-            output_dir, "mat", "cutoffs", subdir, f"{clade}_samples.txt"
+            output_dir, "mat", "clades", subdir, f"{clade}_samples.txt"
         )
         if included:
             if not os.path.isfile(samples_path):
@@ -1606,7 +1609,7 @@ def validate_cutoff_pcps(output_dir):
             days=int(row["max_predicted_days_past_cutoff"])
         )
         samples_path = os.path.join(
-            output_dir, "mat", "cutoffs", row["output_subdir"],
+            output_dir, "mat", "clades", row["output_subdir"],
             f"{row['clade']}_samples.txt",
         )
         if not os.path.isfile(samples_path):
@@ -1666,10 +1669,77 @@ def validate_cutoff_pcps(output_dir):
 
     n_byte_equal = 0
     n_filter_confirmed = 0
+    n_counts_checked = 0
+    n_counts_byte_equal = 0
     for cutoff in degenerate:
         subdir = f"upto_{cutoff}"
         arm = summary[summary["cutoff"].astype(str) == cutoff]
         n_dropped = int(arm["n_predicted_late_dropped"].sum())
+
+        # The counting chain (#163), held to the same standard as the PCPs
+        # below. A cutoff that excluded nothing must reproduce the full tree's
+        # counts byte-for-byte, because both are produced by the same rule
+        # bodies reached through the optional ``{cut_dir}`` prefix -- that
+        # identity is the whole argument for the wildcard over a second set of
+        # duplicated rules, so it is the thing worth checking. Checking only
+        # the PCPs would leave the counting half of a cutoff unverified.
+        # ``sample_dependent`` says whether dropping a sample can move the
+        # file. The two founder tables are functions of the clade *roster*
+        # alone -- ``clade_founder_nts`` reads the per-clade founder FASTAs,
+        # which carry no ``{cut_dir}``, and ``annotate_counts`` derives its
+        # founder table from that plus the reference clade -- so they stay
+        # byte-identical however many samples a cutoff removes. Requiring them
+        # to differ when the filter bites would fail a correct run.
+        for full_rel, cut_rel, sample_dependent in (
+            (
+                "mutation_counts/aggregated.csv",
+                f"mutation_counts/{subdir}/aggregated.csv",
+                True,
+            ),
+            ("clade_founder_nts.csv", f"{subdir}/clade_founder_nts.csv", False),
+            ("counts_all.csv", f"{subdir}/counts_all.csv", True),
+            ("glm/annotated_counts.csv", f"glm/{subdir}/annotated_counts.csv", True),
+            (
+                "glm/clade_founder_annotated.csv",
+                f"glm/{subdir}/clade_founder_annotated.csv",
+                False,
+            ),
+        ):
+            full = os.path.join(output_dir, full_rel)
+            cut = os.path.join(output_dir, cut_rel)
+            if not (os.path.isfile(full) and os.path.isfile(cut)):
+                continue
+            n_counts_checked += 1
+            with open(full, "rb") as a, open(cut, "rb") as b:
+                identical = a.read() == b.read()
+            if n_dropped == 0 or not sample_dependent:
+                if not identical:
+                    reason = (
+                        "selected every sample and dropped none as predicted-late"
+                        if n_dropped == 0
+                        else f"dropped {n_dropped} sample(s) as predicted-late, "
+                        "which cannot move a roster-only table"
+                    )
+                    diffs.append(
+                        f"{cutoff} {reason}, so {cut_rel} must byte-equal "
+                        f"{full_rel}; it does not"
+                    )
+                else:
+                    n_byte_equal += 1
+                    n_counts_byte_equal += 1
+            elif identical:
+                # Same converse as the PCPs, and only for the tables a sample
+                # can reach: a bound that removed samples changes the induced
+                # subtree every count is read off, so it cannot leave the count
+                # tables bit-for-bit unchanged.
+                diffs.append(
+                    f"{cutoff} dropped {n_dropped} sample(s) as predicted-late, "
+                    f"yet {cut_rel} byte-equals {full_rel} -- the filter was "
+                    f"recorded but did not reach the counting chain"
+                )
+            else:
+                n_filter_confirmed += 1
+
         for gene in genes:
             for name in ("all_pcps.csv.gz", "all_pcps_dasm_ready.csv.gz"):
                 full = os.path.join(pcps_root, gene, name)
@@ -1701,6 +1771,17 @@ def validate_cutoff_pcps(output_dir):
                 else:
                     n_filter_confirmed += 1
 
+    # A degenerate cutoff whose counting outputs were all absent would make the
+    # block above compare nothing and report nothing, which is the vacuity the
+    # byte-equality check exists to rule out.
+    if degenerate and n_counts_checked == 0:
+        diffs.append(
+            f"{len(degenerate)} degenerate cutoff arm(s) but none of the "
+            f"per-cutoff counting outputs (mutation_counts/, counts_all.csv, "
+            f"glm/) was present to compare, so the counting half of the cutoff "
+            f"machinery went unchecked"
+        )
+
     # Truncating arms must actually shrink something, or the after-the-cutoff
     # check above ran over sets identical to the full tree's.
     for cutoff in truncating:
@@ -1728,7 +1809,9 @@ def validate_cutoff_pcps(output_dir):
             f"over {len(genes)} gene(s); {n_checked_pcps} PCP(s) checked, "
             f"{n_late} collected after their cutoff; {len(skipped)} "
             f"(cutoff, clade) pair(s) skipped and recorded; "
-            f"{n_byte_equal} degenerate file(s) byte-equal the full tree; "
+            f"{n_byte_equal} degenerate file(s) byte-equal the full tree "
+            f"({n_counts_byte_equal} of {n_counts_checked} counting-chain "
+            f"pair(s), the rest PCP files); "
             f"{n_late_total} sample(s) dropped as predicted-late "
             f"(bound {grace_bound}), {n_undated_total} kept undated; "
             f"{n_predicted_checked} published sample(s) re-checked against "
