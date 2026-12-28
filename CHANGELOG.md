@@ -53,8 +53,8 @@ must be repointed.
 `reference_clade` now fails as the fan-out resolves, naming the cutoff and its
 roster. `annotate_counts` takes `ref_codon`/`ref_motif` from that clade's
 founder row, so such a cutoff cannot be annotated. No production cutoff is
-affected -- 19A carries 11,152 samples at the public tree's earliest rung,
-2020-09-01.
+affected -- 19A carries 11,271 samples at the public tree's earliest rung,
+2021-01-01.
 
 ### v12
 
