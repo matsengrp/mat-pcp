@@ -241,9 +241,14 @@ jobs:
       run: |
         pixi run python tests/test_censor_table.py
 
-    # The date-cutoff PCP subtrees (#149). The CI pipeline run does cover the
-    # roster (its 2020-06-01 arm drops 19A below min_clade_size) and the
-    # degenerate arm's byte-equality, but not the *boundary*: every test-data
+    # The date-cutoff PCP subtrees (#149). The CI pipeline run covers the
+    # truncating arm (2021-06-01 takes 19B to 4 of its 5 samples) and the
+    # degenerate arm's byte-equality, but not the roster and not the
+    # *boundary*. Not the roster because #163 moved the truncating arm off
+    # 2020-06-01, where it had dropped 19A below min_clade_size: on this tree
+    # dropping any clade drops the reference clade first, and a cutoff without
+    # it cannot be annotated, so the skip is driven below at min_clade_size=0
+    # instead. Not the boundary because every test-data
     # date is interior to both arms, so a `<` written for `<=` changes nothing
     # observable. Nor can a run see the ordering guarantee the byte-equality
     # rests on, since the test data's clade lists are already sorted. Both are
