@@ -216,16 +216,16 @@ pcp_gene_to_fitness_gene:
 # `max_leaf_date` -- a cutoff past the tree's own horizon would silently reproduce the
 # full tree under a name claiming otherwise. A cutoff *equal* to `max_leaf_date` is
 # allowed and is the degenerate case: it must reproduce the full outputs byte-for-byte.
-# Twelve cutoffs, 2020-09-01 .. 2025-07-01. Not a semiannual ladder: the first gap
-# is four months and 2022-03-01 is an extra rung, both added after the gisaid-first
-# v12 rebuild had started. Each cutoff rebuilds the whole six-gene PCP family under
+# A semiannual ladder: 1 January and 1 July of each year, 2021-01-01 .. 2025-07-01,
+# ten rungs. The v12 run also carried 2020-09-01 and 2022-03-01; both were dropped
+# for v13, the first because its clade roster is too thin to carry a neutral-model
+# refit and the second because it was an ad-hoc extra rung around the emergence of
+# Omicron. Each cutoff rebuilds the whole six-gene PCP family under
 # `pcps/{gene}/upto_{cutoff}/`, so the `_upto` fan-out scales with this list.
 pcp_date_cutoffs:
-  - "2020-09-01"
   - "2021-01-01"
   - "2021-07-01"
   - "2022-01-01"
-  - "2022-03-01"
   - "2022-07-01"
   - "2023-01-01"
   - "2023-07-01"

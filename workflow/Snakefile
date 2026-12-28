@@ -1355,8 +1355,8 @@ def path_clades(wildcards):
         # A cutoff this early is not a meaningful cutoff: the reference clade
         # is the one every other clade's context is annotated against, and on
         # every production tree it is established long before the first rung
-        # (19A carries 11,152 samples at the public tree's 2020-09-01, the
-        # earliest of twelve). So this is a configuration error, not a state to
+        # (19A carries 11,271 samples at the public tree's 2021-01-01, the
+        # earliest rung). So this is a configuration error, not a state to
         # skip and record.
         #
         # The same gap exists on the subsampling-arm path, where an arm that
@@ -2543,6 +2543,13 @@ rule translate_mat:
         ref_gtf=rules.edit_ref_gtf.output.gtf
     output:
         tsv=os.path.join(OUTDIR, "mutations/{arm_dir}{cut_dir}{clade}_mutations.tsv")
+    resources:
+        # Measured on the v13 public full-tree run, 2026-12-23.
+        # 21J peaked at 2.3 GB on 234 MB of input (K = 10.0); 16 gives ~1.6x headroom.
+        mem_mb=lambda wildcards, input, attempt: max(
+            4000, int(16 * input.size_mb)
+        ) * attempt,
+        runtime=120
     benchmark:
         os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}translate_mat_{clade}.tsv")
     log:
@@ -2569,6 +2576,13 @@ rule mat_sample_paths:
         mat=rules.mat_clade_subset.output.tree
     output:
         tsv=os.path.join(OUTDIR, "mutations/{arm_dir}{cut_dir}{clade}_sample_paths.tsv")
+    resources:
+        # Measured on the v13 public full-tree run, 2026-12-23.
+        # 21J peaked at 2.3 GB on 234 MB of input (K = 10.1); 16 gives ~1.6x headroom.
+        mem_mb=lambda wildcards, input, attempt: max(
+            4000, int(16 * input.size_mb)
+        ) * attempt,
+        runtime=120
     benchmark:
         os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}mat_sample_paths_{clade}.tsv")
     log:
@@ -2589,6 +2603,18 @@ rule sample_path_to_nt_mutations:
         tsv=rules.mat_sample_paths.output.tsv
     output:
         csv=os.path.join(OUTDIR, "mutations/{arm_dir}{cut_dir}{clade}_nt_mutations.csv")
+    resources:
+        # Measured on the v13 public run. 21J peaked at 41.6 GB on 1.91 GB of
+        # input on the full tree (K = 22.3), and at 42.5 GB at the 2022-01-01
+        # cutoff -- a cutoff is NOT strictly cheaper than the full tree, so do
+        # not size this rule on full-tree numbers alone. 34 gives ~1.5x
+        # headroom over the worst observed K. This is the heaviest rule in the
+        # chain by an order of magnitude, and the one that makes an unbudgeted
+        # -j 32 dangerous.
+        mem_mb=lambda wildcards, input, attempt: max(
+            4000, int(34 * input.size_mb)
+        ) * attempt,
+        runtime=120
     benchmark:
         os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}sample_path_to_nt_mutations_{clade}.tsv")
     log:
@@ -2612,6 +2638,15 @@ rule count_mutations_clade:
         clade_founder_fasta=rules.clade_founder_fasta.output.fasta
     output:
         csv=os.path.join(OUTDIR, "mutation_counts/{arm_dir}{cut_dir}{clade}.csv")
+    resources:
+        # Measured on the v13 public full-tree run, 2026-12-23.
+        # 22B peaked at 1.18 GB on 66.8 MB of input (K = 17.6); 28 gives ~1.6x
+        # headroom. 21J is larger in absolute terms (2.97 GB) but cheaper per
+        # MB, so 22B sets the constant.
+        mem_mb=lambda wildcards, input, attempt: max(
+            4000, int(28 * input.size_mb)
+        ) * attempt,
+        runtime=120
     params:
         max_nt_mutations=config["max_nt_mutations"],
         max_reversions_to_ref=config["max_reversions_to_ref"],
@@ -2634,6 +2669,14 @@ rule aggregate_mutation_counts:
         )
     output:
         csv=os.path.join(OUTDIR, "mutation_counts/{arm_dir}{cut_dir}aggregated.csv")
+    resources:
+        # Measured 336 MB on the v13 public full tree; the floor dominates at
+        # every cutoff, since a cutoff aggregates no more clades than the full
+        # tree does.
+        mem_mb=lambda wildcards, input, attempt: max(
+            8000, int(20 * input.size_mb)
+        ) * attempt,
+        runtime=120
     benchmark:
         os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}aggregate_mutation_counts.tsv")
     log:
@@ -2663,6 +2706,14 @@ rule clade_founder_nts:
         fastas=lambda wc: per_clade_inputs(CLADE_FOUNDER_FASTA, wc)
     output:
         csv=os.path.join(OUTDIR, "{arm_dir}{cut_dir}clade_founder_nts.csv")
+    resources:
+        # Measured 398 MB on the v13 public full tree. The inputs are the
+        # per-clade founder FASTAs, which carry no cutoff, so a cutoff costs
+        # no more than the full tree and the floor dominates.
+        mem_mb=lambda wildcards, input, attempt: max(
+            8000, int(20 * input.size_mb)
+        ) * attempt,
+        runtime=120
     benchmark:
         os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}clade_founder_nts.tsv")
     log:
@@ -2694,6 +2745,17 @@ rule build_count_table:
         usher_masked_sites=config["usher_masked_sites"]
     output:
         csv=os.path.join(OUTDIR, "{arm_dir}{cut_dir}counts_all.csv")
+    resources:
+        # Measured on the v13 public run, 2026-12-24: 17.7 GB at the 56-clade
+        # 2025-07-01 cutoff, which is the widest grid any rung builds. The
+        # reservation is kept at 32 GB (1.8x observed) because the cost is set
+        # by the *grid* -- every possible mutation at every clade, including the
+        # zero-count rows -- so it grows with the clade roster rather than with
+        # the samples a cutoff retains.
+        mem_mb=lambda wildcards, input, attempt: max(
+            32000, int(200 * input.size_mb)
+        ) * attempt,
+        runtime=240
     params:
         sites_to_exclude=config.get("sites_to_exclude", []),
         site_include_range=config.get("site_include_range", {"start": 266, "end": 29674})
@@ -2720,6 +2782,16 @@ rule annotate_counts:
     output:
         counts_csv=os.path.join(OUTDIR, "glm/{arm_dir}{cut_dir}annotated_counts.csv"),
         founder_csv=os.path.join(OUTDIR, "glm/{arm_dir}{cut_dir}clade_founder_annotated.csv")
+    resources:
+        # Measured on the v13 public run, 2026-12-24: 3.9 GB at the 2025-07-01
+        # cutoff. The first forecast here was 32 GB, 8x too generous -- the
+        # script annotates in place rather than materialising a second copy of
+        # the grid, so it costs far less than ``build_count_table`` despite
+        # reading that rule's larger output.
+        mem_mb=lambda wildcards, input, attempt: max(
+            8000, int(12 * input.size_mb)
+        ) * attempt,
+        runtime=240
     params:
         reference_clade=REFERENCE_CLADE,
         lightswitch_boundaries=config.get("glm_lightswitch_boundaries", {
