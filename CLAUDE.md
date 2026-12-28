@@ -20,7 +20,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | 3c | Subsampling Arms (#151) | `subsample_clade_samples`, `subsample_correlations`; everything else an arm rebuilds is an existing rule reached through the optional `{arm_dir}` prefix |
 | 4 | Mutation Counting | `count_mutations_clade`, `aggregate_mutation_counts` |
 | 5 | Unified Count Table | `build_count_table` (full mutation grid + actual counts + masking flags, via `modules/masking.py`) |
-| 6 | GLM Rate Estimation | `annotate_counts`, `curate_counts`, `master_table`, `get_rates_table`, plus their per-era counterparts `curate_counts_era`, `master_table_era`, `get_rates_table_era` and `era_fit_summary` (#137), `window_expected_counts` (windowed expected counts + `delta_fitness_ratio`; stays on the **pooled** table) |
+| 6 | GLM Rate Estimation | `annotate_counts`, `curate_counts`, `master_table`, `get_rates_table`, plus their per-era counterparts `curate_counts_era`, `master_table_era`, `get_rates_table_era` and `era_fit_summary` (#137), `neutral_model_drift` (per-cutoff drift against the full tree, #165), `window_expected_counts` (windowed expected counts + `delta_fitness_ratio`; stays on the **pooled** table and on the **full tree's**). The whole chain carries the optional `{cut_dir}` prefix and deliberately no `{arm_dir}` (#165) |
 | 7 | Fitness Estimation | `ntmut_fitness_by_clade`, `aamut_fitness_by_clade`, `aggregate_*_fitness` |
 | 8 | Validation | `extract_mutations_from_pcps`, `validate_pcp_vs_counts` |
 
@@ -925,6 +925,25 @@ mat-pcp/
     *before* the cutoff -- so a mutant implementing the discordance reading gives
     a different answer rather than the same one -- and mutation-tests the filter
     by editing **`modules/cutoffs.py`**, not the script text.
+
+    *An arm reuses the neutral model; a cutoff refits it.* This is the one
+    place `{arm_dir}` and `{cut_dir}` behave differently, and the asymmetry is
+    the point. An arm thins a corpus that was all collected before the same
+    date, so the full tree's model is information it could in principle have
+    had, and handing it that model is conservative for the question an arm
+    asks. A cutoff is *defined* by not having seen later sequences, so a model
+    fitted on the full tree is information from the future. So `curate_counts`
+    and everything down to `get_rates_table` carries `{cut_dir}` and no
+    `{arm_dir}` (#165); `cut_dir` is empty on every arm path, which resolves to
+    exactly the full-tree files an arm read before.
+
+    Two consequences worth knowing before touching this. A rule reached from
+    *outside* the chain cannot resolve `{cut_dir}` and must spell the full-tree
+    path literally -- `window_expected_counts` does, for the same reason
+    `expected_counts_by_clade` spells its arm path. And a thin (cutoff, era)
+    partition can be unfittable: `glm.predict` looks up trained weights per
+    mutation type, so one that has not observed all twelve raises, and being
+    non-empty is not sufficient. `master_table.py` preflights it.
 
     *The masks are shared across cutoffs, which is a real leak, bounded and
     stated.* `masked_nt_sites.csv` and `censored_mutations.csv` come from

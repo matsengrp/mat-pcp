@@ -469,6 +469,12 @@ def cutoff_targets():
             continue
         outdir = tree_outdir(label)
         targets.append(os.path.join(outdir, "pcps/cutoff_summary.csv"))
+        # One row per (cutoff, era) saying how far that cutoff's neutral model
+        # sits from the full tree's (#165). Requested here rather than from
+        # ``results_files`` because that list is fanned over *every* tree and
+        # carries no ``if not cutoffs`` guard, so on a cutoff-free tree it would
+        # request a drift file whose fan-out is empty.
+        targets.append(os.path.join(outdir, "glm/neutral_model_drift.csv"))
         for cutoff in cutoffs:
             subdir = cutoffs_mod.cutoff_dir(cutoff)
             # The counting chain's last output (#163). Requested beside the PCP
@@ -481,6 +487,15 @@ def cutoff_targets():
             targets.append(
                 os.path.join(outdir, "glm", subdir, "annotated_counts.csv")
             )
+            # The neutral model refitted on that cutoff's corpus (#165).
+            # ``era_fit_summary`` is what *builds* the per-era master and rates
+            # tables -- they hang off it rather than off ``rule all``, exactly
+            # as on the full-tree path -- and it records the eras this cutoff
+            # has no clades for.
+            targets += [
+                os.path.join(outdir, subdir, "rates_table.csv"),
+                os.path.join(outdir, "glm", subdir, "era_fit_summary.csv"),
+            ]
             for gene in PCP_GENES:
                 targets += [
                     os.path.join(outdir, "pcps", gene, subdir, name)
@@ -1175,23 +1190,48 @@ def eras_present(wildcards):
     ``glm/era_fit_summary.csv`` so the absence is auditable from the output tree
     (``rule era_fit_summary``).
 
+    An empty partition is the *sufficient* condition for the raise, not the
+    necessary one, and #165 made the difference reachable. ``glm.predict`` looks
+    up trained weights per mutation type, so a partition missing any one of the
+    twelve raises the same error while being plainly non-empty -- measured on
+    the shipped GLM fixture, whose first 200 of 3,161 synonymous rows raise.
+    Skipping an absent era here does not cover that case; ``master_table.py``
+    guards it with a message that names the table being fitted.
+
+    A **cutoff** reaches this through ``neutral_model_clades``, so its era set
+    is the eras present *in that cutoff's roster*, not the full tree's (#165).
+    On the public tree the Omicron era is absent at ``2021-01-01`` and
+    ``2021-07-01`` for exactly this reason, and those two skips are recorded in
+    that cutoff's own ``glm/upto_{cutoff}/era_fit_summary.csv``.
+
     Raises via ``era.era_for_clade`` on a clade with no era, which is the
     intended behaviour: an unmapped clade must stop the run rather than land in a
     default bucket. Configs whose clade column carries non-clade values
     (``recombinant`` in the test data) exclude them via ``clades_to_exclude``.
     """
-    clades = clades_w_adequate_counts(wildcards)
+    clades = neutral_model_clades(wildcards)
     partition = era_mod.partition_clades(clades)
     return [era for era in era_mod.ERAS if era in partition]
 
 
 def era_rate_table_inputs(wildcards):
-    """Per-era master and rates tables for the eras present on this tree."""
+    """Per-era master and rates tables for the eras present on this (tree, cutoff).
+
+    Both paths are built as literals rather than from ``rules.*``, so neither
+    carries a wildcard on its own and ``{cut_dir}`` has to be substituted here
+    (#165). Omitting it would leave every cutoff's ``era_fit_summary`` depending
+    on the **full tree's** tables -- the per-cutoff refit would never be built,
+    and the summary would report it as fitted.
+    """
     outdir = tree_outdir(wildcards.tree)
+    cut_dir = cut_dir_of(wildcards)
     return [
-        os.path.join(outdir, subpath.format(era=era))
+        os.path.join(outdir, subpath.format(cut_dir=cut_dir, era=era))
         for era in eras_present(wildcards)
-        for subpath in ("glm/master_table_{era}.csv", "rates_table_{era}.csv")
+        for subpath in (
+            "glm/{cut_dir}master_table_{era}.csv",
+            "{cut_dir}rates_table_{era}.csv",
+        )
     ]
 
 
@@ -1315,6 +1355,27 @@ def cutoff_of(wildcards):
     return cut_dir[len(cutoffs_mod.CUTOFF_DIR_PREFIX):].rstrip("/")
 
 
+def neutral_model_clades(wildcards):
+    """Roster for the GLM fan-out: the cutoff's when there is one, else the full tree's.
+
+    Deliberately **not** ``path_clades``. On an arm that returns the *arm's*
+    roster, and an arm must fit the eras of the full roster: an arm reads the
+    full tree's per-era curated tables unchanged (see the block above
+    ``arm_dir_of``), so letting its era set follow its own thinned roster would
+    silently change which eras it fits, and would add a dependency on the arm's
+    retained-counts checkpoint that the GLM path does not otherwise have.
+
+    Forward-references ``clades_w_adequate_counts_upto`` and ``cutoff_of``,
+    which is safe because every caller is a Snakemake input function, evaluated
+    at DAG construction after the whole file is parsed. It is sited here, beside
+    the cutoff helpers it delegates to, rather than beside ``eras_present``.
+    """
+    cutoff = cutoff_of(wildcards)
+    if cutoff is None:
+        return clades_w_adequate_counts(wildcards)
+    return clades_w_adequate_counts_upto(wildcards, cutoff)
+
+
 def path_clades(wildcards):
     """The clade roster for this (tree, arm_dir, cut_dir) invocation (#163).
 
@@ -1423,6 +1484,17 @@ def _requested_clades_by_cutoff(wildcards):
 # full-tree neutral information it would not have if the clade were genuinely
 # this thinly sampled, which is conservative for the hypothesis being tested --
 # it can only make the counts estimator look better.
+#
+# **A date cutoff is the opposite case and does refit** (#165). An arm thins a
+# corpus that was all collected before the same date, so the full tree's model
+# is information it could in principle have had; a cutoff is defined by *not*
+# having seen anything collected after it, so a model fitted on the full tree
+# is information from the future. The GLM chain therefore carries ``{cut_dir}``
+# where it carries no ``{arm_dir}``, and the paths above read
+# ``glm/{cut_dir}curated_counts*.csv``, ``glm/{cut_dir}master_table*.csv`` and
+# ``{cut_dir}rates_table*.csv``. The arm reuse described here is unchanged:
+# ``cut_dir`` is empty on every arm path, which resolves to exactly the
+# full-tree files an arm read before.
 #
 # The per-clade ``evol_time`` normalization *does* track the subsample, which is
 # the intended effect: it is what makes an arm's expected counts fall with the
@@ -2807,6 +2879,36 @@ rule annotate_counts:
         "scripts/annotate_counts.py"
 
 
+def glm_training_inputs(wildcards):
+    """The counts tables the GLM fits on, for this invocation's cutoff (#165).
+
+    Carries ``{cut_dir}`` and deliberately **not** ``{arm_dir}``. The two
+    prefixes pull in opposite directions here and the asymmetry is the point:
+
+    - An **arm** thins samples and must read the neutral model *unchanged*, so
+      the dependency chain ``annotate_counts -> curate_counts -> master_table ->
+      rates_table`` is cut at ``curate_counts``. Following
+      ``rules.annotate_counts.output`` would carry ``{arm_dir}`` through and make
+      refitting the default for every arm (#151).
+    - A **cutoff** is the opposite case. It exists to be a self-contained
+      training world, so it *must* refit: a model fitted on the full tree has
+      seen sequences collected after the cutoff, which is the leak EPIC #162
+      exists to close (#165).
+
+    So the pin moved rather than disappearing: it is now arm-only. Both rules
+    below share this one function, so the two cannot drift apart -- they
+    previously carried the same seven-line comment twice.
+    """
+    outdir = tree_outdir(wildcards.tree)
+    cut_dir = cut_dir_of(wildcards)
+    return {
+        "counts": os.path.join(outdir, f"glm/{cut_dir}annotated_counts.csv"),
+        "clade_founder": os.path.join(
+            outdir, f"glm/{cut_dir}clade_founder_annotated.csv"
+        ),
+    }
+
+
 rule curate_counts:
     """Curate counts for GLM training (filter to conserved sites, exclude problematic sites).
 
@@ -2815,21 +2917,21 @@ rule curate_counts:
     arm of the downstream per-era experiment (#137 Task 3), not legacy baggage.
     """
     input:
-        # Pinned to the **full tree's** annotated counts, not
-        # ``rules.annotate_counts.output`` -- that reference now carries
-        # ``{arm_dir}`` and would drag the GLM refit into every arm. The
-        # neutral model is fitted once, on all the data, and an arm reads it
-        # unchanged; this is the deliberate cut in the dependency chain
-        # ``annotate_counts -> curate_counts -> master_table -> rates_table``,
-        # which otherwise makes refitting the default (#151).
-        counts=os.path.join(OUTDIR, "glm/annotated_counts.csv"),
-        clade_founder=os.path.join(OUTDIR, "glm/clade_founder_annotated.csv")
+        unpack(glm_training_inputs)
     output:
-        curated=os.path.join(OUTDIR, "glm/curated_counts.csv")
+        curated=os.path.join(OUTDIR, "glm/{cut_dir}curated_counts.csv")
     params:
         era=None
+    resources:
+        # Measured on the public tree's 11 (full tree + ten cutoffs) jobs:
+        # peaks at 3,981 MB, 17.6 s. Headroom for the gisaid-and-public tree,
+        # whose annotated counts are about twice the size.
+        mem_mb=12000,
+        runtime=60
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{cut_dir}curate_counts.tsv")
     log:
-        os.path.join(OUTDIR, "log/curate_counts.log")
+        os.path.join(OUTDIR, "log/{cut_dir}curate_counts.log")
     conda:
         "envs/default.yml"
     script:
@@ -2845,21 +2947,21 @@ rule curate_counts_era:
     clades away, so there is nothing left to partition on.
     """
     input:
-        # Pinned to the **full tree's** annotated counts, not
-        # ``rules.annotate_counts.output`` -- that reference now carries
-        # ``{arm_dir}`` and would drag the GLM refit into every arm. The
-        # neutral model is fitted once, on all the data, and an arm reads it
-        # unchanged; this is the deliberate cut in the dependency chain
-        # ``annotate_counts -> curate_counts -> master_table -> rates_table``,
-        # which otherwise makes refitting the default (#151).
-        counts=os.path.join(OUTDIR, "glm/annotated_counts.csv"),
-        clade_founder=os.path.join(OUTDIR, "glm/clade_founder_annotated.csv")
+        unpack(glm_training_inputs)
     output:
-        curated=os.path.join(OUTDIR, "glm/curated_counts_{era}.csv")
+        curated=os.path.join(OUTDIR, "glm/{cut_dir}curated_counts_{era}.csv")
     params:
         era=lambda wildcards: wildcards.era
+    resources:
+        # Measured on the public tree's 11 (full tree + ten cutoffs) jobs:
+        # peaks at 3,957 MB, 17.5 s. Headroom for the gisaid-and-public tree,
+        # whose annotated counts are about twice the size.
+        mem_mb=12000,
+        runtime=60
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{cut_dir}curate_counts_{era}.tsv")
     log:
-        os.path.join(OUTDIR, "log/curate_counts_{era}.log")
+        os.path.join(OUTDIR, "log/{cut_dir}curate_counts_{era}.log")
     conda:
         "envs/default.yml"
     script:
@@ -2885,7 +2987,7 @@ rule master_table:
     input:
         curated_counts=rules.curate_counts.output.curated
     output:
-        master_table=os.path.join(OUTDIR, "glm/master_table.csv")
+        master_table=os.path.join(OUTDIR, "glm/{cut_dir}master_table.csv")
     params:
         lightswitch_boundaries=config.get("glm_lightswitch_boundaries", {
             "CT": 13467, "AT": 21562, "CG": 21562, "GC": 21562
@@ -2896,9 +2998,9 @@ rule master_table:
         mem_mb=2000,
         runtime=60
     benchmark:
-        os.path.join(OUTDIR, "benchmarks/master_table.tsv")
+        os.path.join(OUTDIR, "benchmarks/{cut_dir}master_table.tsv")
     log:
-        os.path.join(OUTDIR, "log/master_table.log")
+        os.path.join(OUTDIR, "log/{cut_dir}master_table.log")
     conda:
         "envs/default.yml"
     script:
@@ -2915,7 +3017,7 @@ rule master_table_era:
     input:
         curated_counts=rules.curate_counts_era.output.curated
     output:
-        master_table=os.path.join(OUTDIR, "glm/master_table_{era}.csv")
+        master_table=os.path.join(OUTDIR, "glm/{cut_dir}master_table_{era}.csv")
     params:
         lightswitch_boundaries=config.get("glm_lightswitch_boundaries", {
             "CT": 13467, "AT": 21562, "CG": 21562, "GC": 21562
@@ -2926,23 +3028,93 @@ rule master_table_era:
         mem_mb=2000,
         runtime=60
     benchmark:
-        os.path.join(OUTDIR, "benchmarks/master_table_{era}.tsv")
+        os.path.join(OUTDIR, "benchmarks/{cut_dir}master_table_{era}.tsv")
     log:
-        os.path.join(OUTDIR, "log/master_table_{era}.log")
+        os.path.join(OUTDIR, "log/{cut_dir}master_table_{era}.log")
     conda:
         "envs/default.yml"
     script:
         "scripts/master_table.py"
 
 
+# Whether a refitted cutoff that introduces a negative rate the full tree does
+# not have should *fail* rather than record it (#165).
+#
+# **Default false, on measured evidence.** #165 specified this as a hard gate,
+# and the public tree's own run says it cannot be one: of 30 refitted (cutoff,
+# era) cells, four introduce new negatives -- 2021-01-01 pooled and pre-Omicron
+# (7 each), 2021-07-01 (5), and 2022-01-01 x Omicron (4). Those are the three
+# earliest rungs, which are exactly the cutoffs a forecasting experiment most
+# needs, so arming the gate would stop the run on the cells it exists to
+# measure. The number is reported per cell in ``glm/neutral_model_drift.csv``
+# (``n_new_negative_rates``), so nothing is hidden by not raising; what a
+# negative rate should mean for a *consumer* is a per-cell decision, and it
+# belongs where a model is actually consumed per clade (the fitness issue),
+# not in a run-wide abort here.
+#
+# Set it true on a corpus where a clean refit is expected and a new negative
+# should stop the run. The gate's logic is exercised at both outcomes by
+# ``tests/test_negative_rate_gate.py`` regardless of this flag.
+def _as_bool(value, where):
+    """A config flag that may arrive from YAML or from ``--config key=value``.
+
+    ``--config`` hands every value through as a string, and ``bool("false")`` is
+    ``True`` -- a silent inversion of exactly the flag a maintainer reached for
+    the command line to set.
+    """
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"true", "yes", "1"}:
+        return True
+    if text in {"false", "no", "0"}:
+        return False
+    raise ValueError(f"config {where!r} must be a boolean; got {value!r}")
+
+
+STRICT_NEUTRAL_MODEL_RATES = _as_bool(
+    config.get("neutral_model_strict_negative_rates", False),
+    "neutral_model_strict_negative_rates",
+)
+
+
+def full_tree_rates_reference(wildcards):
+    """The full tree's rates table for this era, as the negative-rate baseline.
+
+    Empty on the full-tree path itself, which is what keeps this out of a cycle:
+    the full tree's ``rates_table.csv`` cannot be its own reference. Empty on an
+    arm too -- these rules carry no ``{arm_dir}``, so an arm reads the full
+    tree's table unchanged and has nothing to gate (#165).
+
+    Declared as an *input* rather than a param because the script reads the file,
+    so Snakemake has to build it first.
+    """
+    if not cut_dir_of(wildcards):
+        return []
+    era = getattr(wildcards, "era", None)
+    name = "rates_table.csv" if era is None else f"rates_table_{era}.csv"
+    return os.path.join(tree_outdir(wildcards.tree), name)
+
+
 rule get_rates_table_era:
     """Extract one era's rates table for sites after boundary (#137)."""
     input:
-        master_table=rules.master_table_era.output.master_table
+        master_table=rules.master_table_era.output.master_table,
+        reference=full_tree_rates_reference
+    params:
+        strict_negative_rates=STRICT_NEUTRAL_MODEL_RATES
     output:
-        rates_table=os.path.join(OUTDIR, "rates_table_{era}.csv")
+        rates_table=os.path.join(OUTDIR, "{cut_dir}rates_table_{era}.csv")
+    resources:
+        # Measured on the public tree's 11 (full tree + ten cutoffs) jobs:
+        # peaks at 91 MB, 1.8 s. Headroom for the gisaid-and-public tree,
+        # whose annotated counts are about twice the size.
+        mem_mb=2000,
+        runtime=30
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{cut_dir}get_rates_table_{era}.tsv")
     log:
-        os.path.join(OUTDIR, "log/get_rates_table_{era}.log")
+        os.path.join(OUTDIR, "log/{cut_dir}get_rates_table_{era}.log")
     conda:
         "envs/default.yml"
     script:
@@ -2961,11 +3133,23 @@ rule era_fit_summary:
     input:
         era_rate_table_inputs
     output:
-        summary=os.path.join(OUTDIR, "glm/era_fit_summary.csv")
+        summary=os.path.join(OUTDIR, "glm/{cut_dir}era_fit_summary.csv")
     params:
-        clades=clades_w_adequate_counts
+        # ``neutral_model_clades``, not ``clades_w_adequate_counts``: the latter
+        # keys on ``wildcards.tree`` alone, so at an early cutoff the declared
+        # inputs would carry only the eras that cutoff has while the params
+        # still partitioned into every era the full tree has -- which the
+        # script's own cross-check turns into a hard ValueError (#165).
+        clades=neutral_model_clades,
+        cut_dir=cut_dir_of
+    resources:
+        # Reads only the per-era table basenames, not their contents.
+        mem_mb=2000,
+        runtime=30
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{cut_dir}era_fit_summary.tsv")
     log:
-        os.path.join(OUTDIR, "log/era_fit_summary.log")
+        os.path.join(OUTDIR, "log/{cut_dir}era_fit_summary.log")
     conda:
         "envs/default.yml"
     script:
@@ -2975,15 +3159,117 @@ rule era_fit_summary:
 rule get_rates_table:
     """Extract final rates table for sites after boundary."""
     input:
-        master_table=rules.master_table.output.master_table
+        master_table=rules.master_table.output.master_table,
+        reference=full_tree_rates_reference
+    params:
+        strict_negative_rates=STRICT_NEUTRAL_MODEL_RATES
     output:
-        rates_table=os.path.join(OUTDIR, "rates_table.csv")
+        rates_table=os.path.join(OUTDIR, "{cut_dir}rates_table.csv")
+    resources:
+        # Measured on the public tree's 11 (full tree + ten cutoffs) jobs:
+        # peaks at 80 MB, 2.0 s. Headroom for the gisaid-and-public tree,
+        # whose annotated counts are about twice the size.
+        mem_mb=2000,
+        runtime=30
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{cut_dir}get_rates_table.tsv")
     log:
-        os.path.join(OUTDIR, "log/get_rates_table.log")
+        os.path.join(OUTDIR, "log/{cut_dir}get_rates_table.log")
     conda:
         "envs/default.yml"
     script:
         "scripts/get_rates_table.py"
+
+
+def _neutral_model_manifest(wildcards):
+    """Every (cutoff, era) rates table this tree should have, with its status.
+
+    One builder behind both the rule's ``input:`` and its ``params:``, so the
+    files Snakemake builds and the cells the script expects cannot disagree --
+    the failure mode would be a drift row silently computed against the wrong
+    file, which no assertion downstream would catch.
+
+    ``era`` is ``"pooled"`` for the clade-pooled table. ``source`` is ``refit``
+    for a cell with a table, ``absent`` for an era with no clades at that cutoff
+    (on the public tree: Omicron at the first two rungs, and nothing else).
+    There is deliberately no third value: choosing a *substitute* model for a
+    thinly-fitted cell is i3's, and this table is the evidence it chooses from.
+    """
+    outdir = tree_outdir(wildcards.tree)
+
+    def cell(cutoff, era, rel):
+        return {
+            "cutoff": cutoff,
+            "era": era,
+            "source": "refit",
+            "path": os.path.join(outdir, rel),
+        }
+
+    def eras_of(clades):
+        partition = era_mod.partition_clades(clades)
+        return [era for era in era_mod.ERAS if era in partition]
+
+    rows = [cell("full_tree", "pooled", "rates_table.csv")]
+    full_eras = eras_of(clades_w_adequate_counts(wildcards))
+    for era in era_mod.ERAS:
+        if era in full_eras:
+            rows.append(cell("full_tree", era, f"rates_table_{era}.csv"))
+        else:
+            rows.append(
+                {"cutoff": "full_tree", "era": era, "source": "absent", "path": None}
+            )
+
+    for cutoff in cutoffs_for_tree(wildcards.tree):
+        subdir = cutoffs_mod.cutoff_dir(cutoff)
+        rows.append(cell(cutoff, "pooled", os.path.join(subdir, "rates_table.csv")))
+        cut_eras = eras_of(clades_w_adequate_counts_upto(wildcards, cutoff))
+        for era in era_mod.ERAS:
+            if era in cut_eras:
+                rows.append(
+                    cell(cutoff, era, os.path.join(subdir, f"rates_table_{era}.csv"))
+                )
+            else:
+                rows.append(
+                    {"cutoff": cutoff, "era": era, "source": "absent", "path": None}
+                )
+    return rows
+
+
+def neutral_model_drift_inputs(wildcards):
+    return [row["path"] for row in _neutral_model_manifest(wildcards) if row["path"]]
+
+
+rule neutral_model_drift:
+    """How far each cutoff's neutral model sits from the full tree's (#165).
+
+    One file spanning every cutoff and era, which is not expressible as a
+    wildcard, so the fan-out is built per tree -- the same shape as
+    ``rule cutoff_pcp_summary``.
+
+    This is the deliverable EPIC #162 needs and does not have today: a cutoff's
+    model is either close enough to the full tree's to be used as-is, or it is
+    not, and that is a measurement rather than a judgement made in advance from
+    a date. i3 reads it to decide what should serve a thinly-fitted cell.
+    """
+    input:
+        neutral_model_drift_inputs
+    output:
+        drift=os.path.join(OUTDIR, "glm/neutral_model_drift.csv")
+    params:
+        manifest=_neutral_model_manifest
+    resources:
+        # Measured: peaks at 82 MB, 1.9 s over 33 (cutoff, era) cells. Each
+        # rates table is 384 rows.
+        mem_mb=2000,
+        runtime=30
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/neutral_model_drift.tsv")
+    log:
+        os.path.join(OUTDIR, "log/neutral_model_drift.log")
+    conda:
+        "envs/default.yml"
+    script:
+        "scripts/neutral_model_drift.py"
 
 
 rule window_expected_counts:
@@ -3008,7 +3294,12 @@ rule window_expected_counts:
     input:
         founder_muts=rules.window_subtree_counts.output.founder_muts,
         subtree_counts=rules.window_subtree_counts.output.subtree_counts,
-        master_table=rules.master_table.output.master_table,
+        # Pinned to the **full tree's** master table, spelled literally rather
+        # than as ``rules.master_table.output`` -- that reference now carries
+        # ``{cut_dir}`` and this rule has no cutoff of its own to resolve it
+        # from (#165). The windowed trajectory is a full-tree product; it is not
+        # built per cutoff, so the full-tree neutral model is the right one.
+        master_table=os.path.join(OUTDIR, "glm/master_table.csv"),
         coding_sites=rules.ref_coding_sites.output.csv,
         ref_fasta=rules.get_ref_fasta.output.ref_fasta,
         site_mask=rules.get_site_mask.output.csv,

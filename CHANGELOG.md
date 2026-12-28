@@ -28,11 +28,11 @@ and counts-based fitness were computed once on the full tree and reused at every
 cutoff, so a model trained at *T* was scored against quantities derived from
 sequences collected after *T*.
 
-This section is **not complete**. The neutral model (i2) and counts-based fitness
-(i3) are still computed once on the full tree. The git tag and the final
-schema sweep land when i3 does, following
-[#138](https://github.com/matsengrp/mat-pcp/issues/138); until then a v13 output
-tree carries per-cutoff counts and full-tree everything-below.
+This section is **not complete**. Counts-based fitness (i3) is still computed
+once on the full tree. The git tag and the final schema sweep land when i3 does,
+following [#138](https://github.com/matsengrp/mat-pcp/issues/138); until then a
+v13 output tree carries per-cutoff counts and a per-cutoff neutral model, with
+full-tree fitness below them.
 
 #### Mutation counts per date cutoff (#163)
 
@@ -55,6 +55,48 @@ roster. `annotate_counts` takes `ref_codon`/`ref_motif` from that clade's
 founder row, so such a cutoff cannot be annotated. No production cutoff is
 affected -- 19A carries 11,271 samples at the public tree's earliest rung,
 2021-01-01.
+
+#### Neutral model per date cutoff (#165)
+
+The GLM chain from `curate_counts` to `get_rates_table`, and its `_era` twins,
+now carry the same optional `upto_{cutoff}/` segment: a cutoff refits the
+neutral model on its own corpus instead of reading one fitted on the full tree.
+New per-cutoff outputs are `glm/upto_{cutoff}/curated_counts*.csv`,
+`glm/upto_{cutoff}/master_table*.csv`, `upto_{cutoff}/rates_table*.csv` and
+`glm/upto_{cutoff}/era_fit_summary.csv`.
+
+**Subsampling arms are unchanged.** The pin that kept `curate_counts` off
+`{arm_dir}` moved rather than disappearing: an arm thins a corpus collected
+before the same date and still reads the full tree's model, while a cutoff is
+defined by not having seen later sequences and must refit.
+
+**Every era present at a cutoff is refit, however thin, and nothing is
+substituted.** `glm/upto_{cutoff}/era_fit_summary.csv` gains a `source` column
+(`refit` or `absent`), and the new `glm/neutral_model_drift.csv` reports, per
+(cutoff, era), the correlation against the full tree's same-era rates, the worst
+per-parameter log2 fold change and the cell attaining it, how many of the 384
+rates move by more than 2x, and how many rates are negative.
+
+**A thin era can be unfittable.** `glm.predict` looks up trained weights per
+mutation type, so a partition that has not observed all twelve raises -- being
+non-empty is not sufficient, which contradicts what #165 assumed. Before this
+change every fit was on a full tree, where all twelve always appear, so the case
+could not be reached. `master_table.py` now preflights it and names the table it
+could not fit.
+
+**New config key**: `neutral_model_strict_negative_rates` (default `false`).
+When true, a refitted cutoff that introduces a negative rate at a cell the full
+tree's same-era table does not have fails the run. The comparison is relative
+rather than absolute because the public tree's full Omicron table already
+carries two negative cells (`TG/GTA` at `unpaired` 0 and 1), so an absolute
+check would fail every cutoff of that tree.
+
+It defaults to recording rather than failing because the public tree's run says
+a hard gate is not survivable: of 30 refitted (cutoff, era) cells, four
+introduce new negatives -- `2021-01-01` pooled and pre-Omicron (7 each),
+`2021-07-01` (5), and `2022-01-01` x Omicron (4) -- and those are the three
+earliest rungs, the cutoffs a forecasting experiment most needs. The count is
+reported per cell in `glm/neutral_model_drift.csv`.
 
 ### v12
 

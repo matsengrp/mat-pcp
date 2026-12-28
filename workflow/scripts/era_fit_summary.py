@@ -19,6 +19,19 @@ requested as inputs must be exactly the non-empty eras of the clade list. Those
 two are derived independently -- the Snakefile's ``eras_present`` resolves the
 ``get_clades`` checkpoint, this re-partitions the clade list handed to it -- so a
 disagreement means one of them is wrong and neither can be trusted.
+
+At a **date cutoff** the same file records the same thing for that cutoff's own
+refitted model (#165): both sides of the cross-check must then be the cutoff's
+roster, which is why the Snakefile passes ``neutral_model_clades`` rather than
+``clades_w_adequate_counts`` -- the latter keys on the tree alone, so an early
+cutoff would partition into eras whose tables the DAG correctly never built, and
+the cross-check above would raise on a correct run.
+
+The ``source`` column is ``refit`` or ``absent`` and is, in this issue, exactly
+the ``fitted`` boolean restated. It is written anyway because i3 adds a third
+value for a cell served by a substitute model, and a consumer keyed on a
+two-valued string extends without a schema change where one keyed on a boolean
+does not.
 """
 
 import os
@@ -27,6 +40,10 @@ from importlib import util as importlib_util
 
 output_csv = snakemake.output.summary
 clades = list(snakemake.params.clades)
+# ``""`` on the full-tree path, ``upto_<date>/`` at a cutoff (#165). The two
+# path columns below name files relative to the tree's output root, so they must
+# carry it or every cutoff's summary would point at the full tree's tables.
+cut_dir = getattr(snakemake.params, "cut_dir", "") or ""
 log_file = snakemake.log[0] if hasattr(snakemake, "log") and snakemake.log else None
 
 
@@ -92,10 +109,13 @@ for era_name in era_mod.ERAS:
             "fitted": fitted,
             "n_clades": len(era_clades),
             "clades": ";".join(era_clades),
+            "source": "refit" if fitted else "absent",
             "master_table": (
-                f"glm/master_table_{era_name}.csv" if fitted else ""
+                f"glm/{cut_dir}master_table_{era_name}.csv" if fitted else ""
             ),
-            "rates_table": (f"rates_table_{era_name}.csv" if fitted else ""),
+            "rates_table": (
+                f"{cut_dir}rates_table_{era_name}.csv" if fitted else ""
+            ),
         }
     )
     if fitted:

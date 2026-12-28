@@ -76,6 +76,31 @@ if "nt_site_before_boundary" not in counts.columns:
 log(f"Light-switch boundaries: {lightswitch_boundaries}")
 rate = rates_module.Rates(lightswitch_boundaries)
 
+# Every mutation type the rate grid covers must appear in the training rows.
+# This is the real precondition for a fit, and it is *not* "the partition is
+# non-empty" (#165): ``glm.predict`` looks up trained weights per mutation type
+# and raises ``No trained weights found for mutation type CA`` if even one of
+# the twelve is missing. Measured on the shipped GLM fixture: the full 3,161
+# synonymous rows fit, while its first 200 rows -- plainly non-empty -- raise.
+#
+# Before #165 every fit was on the full tree, where all twelve always appear, so
+# this could not be reached. A date cutoff can reach it: an era represented by
+# one small clade may simply not have observed some mutation type yet. The guard
+# is here rather than in ``rates.py`` so the message can name the table being
+# built, which is what says *which* (cutoff, era) is too thin.
+expected_types = set(rate.rates["mut_type"].unique())
+present_types = set(counts["mut_type"].unique())
+missing_types = sorted(expected_types - present_types)
+if missing_types:
+    raise ValueError(
+        f"cannot fit {output_csv}: the training rows carry no observed "
+        f"{', '.join(missing_types)} mutation(s), but the rate grid covers all "
+        f"{len(expected_types)} mutation types and the GLM looks up trained "
+        f"weights per type. This partition is too thin to fit -- "
+        f"{len(counts)} synonymous training row(s) over "
+        f"{len(present_types)} mutation type(s)."
+    )
+
 # Fit GLM and populate rates
 log("Training GLM...")
 rate.populate_rates(counts)

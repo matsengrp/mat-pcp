@@ -164,8 +164,16 @@ Supporting outputs: `mat/clades/upto_{cutoff}/{clade}_samples.txt` (the sample l
 | `upto_{cutoff}/clade_founder_nts.csv` | `clade_founder_nts.csv` |
 | `upto_{cutoff}/counts_all.csv` | `counts_all.csv` |
 | `glm/upto_{cutoff}/annotated_counts.csv`, `clade_founder_annotated.csv` | their full-tree counterparts |
+| `glm/upto_{cutoff}/curated_counts.csv`, `curated_counts_{era}.csv` | their full-tree counterparts |
+| `glm/upto_{cutoff}/master_table.csv`, `master_table_{era}.csv` | their full-tree counterparts |
+| `upto_{cutoff}/rates_table.csv`, `rates_table_{era}.csv` | `rates_table.csv`, `rates_table_{era}.csv` |
+| `glm/upto_{cutoff}/era_fit_summary.csv` | `glm/era_fit_summary.csv` |
 
-The chain **stops at `annotate_counts`**. `curate_counts` and everything below it — the neutral model, the rates tables and the counts-based fitness — still read the full tree's `glm/annotated_counts.csv` at every cutoff. Closing that remaining leak is the work of #162's later issues, so a per-cutoff `glm/upto_{cutoff}/curated_counts.csv` does not exist and its absence is not a wiring fault.
+The chain **stops at `get_rates_table`** (v13+; #165). The neutral model is now refitted per cutoff on that cutoff's own corpus, so `glm/upto_{cutoff}/curated_counts.csv` and the rates tables below it do exist. What still reads the full tree at every cutoff is the counts-based fitness — `expected_counts_by_clade` and everything below it — which is #162's remaining issue.
+
+A cutoff refits **every era that has at least one clade at that cutoff**, however thin, and substitutes nothing: `glm/upto_{cutoff}/era_fit_summary.csv` records each era as `refit` or `absent`, and `glm/neutral_model_drift.csv` says how far each refit moved. Choosing a substitute model for a thinly-fitted cell is deliberately not done here — that decision reads the drift table and belongs to the fitness issue, where a model is actually consumed per clade.
+
+**A thin era may be unfittable, and that stops the run.** `glm.predict` looks up trained weights per mutation type, so a partition that has not observed all twelve raises — being non-empty is not sufficient. `master_table.py` preflights this and names the table it could not fit.
 
 **The cutoff is inclusive.** A sample collected *on* the cutoff date is in the set — "at or before". The comparison is against the *coerced* `date` column of `mat/filtered_metadata.tsv.gz`, so a month-resolution value would be compared as the 15th; every shipped config lists `MONTH`/`YEAR` in `invalid_date_resolutions`, so in practice every retained sample is day-resolution.
 
@@ -492,10 +500,13 @@ Which eras this tree's run fitted, and which it skipped.
 |--------|------|-------------|
 | `era` | string | `pre_omicron` or `omicron`. **Every** era appears, fitted or not. |
 | `fitted` | boolean | Whether a rate table was produced for this era. |
+| `source` | string | `refit` or `absent` (v13+). Where this era's model came from. |
 | `n_clades` | int | Clades in this era on this tree. |
 | `clades` | string | `;`-joined clade labels, in Nextstrain order. |
 | `master_table` | string | Relative path to the era's master table, or empty if skipped. |
 | `rates_table` | string | Relative path to the era's rates table, or empty if skipped. |
+
+A per-cutoff copy lives at `glm/upto_{cutoff}/era_fit_summary.csv` (v13+), recording the same thing for that cutoff's own refit; its two path columns are relative to the tree root and carry the cutoff directory. `source` restates `fitted` exactly in v13 and is written anyway, because a cell served by a substitute model is a third value the fitness issue adds, and a consumer keyed on a string extends where one keyed on a boolean does not.
 
 **Why this file exists.** An era with no clades on a tree is skipped — the GLM
 cannot fit an empty partition, and single-era trees are normal (the test config's

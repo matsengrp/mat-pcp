@@ -10,6 +10,12 @@ import pandas as pd
 import numpy as np
 from importlib import util as importlib_util
 
+# A rate at or below this is "significantly negative" -- a GLM prediction on
+# sparse data, not a real rate. Module level rather than function local so the
+# per-cutoff gate in ``scripts/get_rates_table.py`` shares one threshold with
+# the warn below; two copies would drift (#165, originally #55).
+NEGATIVE_RATE_TOLERANCE = -1e-6
+
 
 def _load_glm_module():
     """Load the glm module from the same directory."""
@@ -158,7 +164,10 @@ class Rates:
         # Validate: warn about significantly negative rates
         # Note: Sparse data can cause negative rates in GLM predictions
         # Original issue #55 had TA/TG rates of -0.003 to -0.004
-        NEGATIVE_RATE_TOLERANCE = -1e-6
+        #
+        # Warn-only, and on the full 512-row grid. The gate that *raises* is in
+        # ``scripts/get_rates_table.py``, on the 384-row shipped table and only
+        # for a refitted cutoff -- see there for why the two differ (#165).
         negative_rates = self.rates[self.rates["rate"] < NEGATIVE_RATE_TOLERANCE]
         if len(negative_rates) > 0:
             # Log warning but don't fail (sparse test data can have unstable predictions)
