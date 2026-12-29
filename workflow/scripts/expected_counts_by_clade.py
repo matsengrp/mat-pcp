@@ -72,7 +72,32 @@ log(f"Loaded {len(counts_df)} count entries")
 # load_curated_muts filters to synonymous mutations -- the whole neutral-rate
 # restriction. Do NOT replace it with pd.read_csv (#126).
 input_keys = set(snakemake.input.keys())
+# ``curated_pooled`` is the cutoff's clade-pooled training frame, supplied in
+# place of the per-era ones at a cutoff before ``neutral_model_era_split_from``
+# (#167). It is a degenerate partition: one bucket, serving every clade. The
+# dispatch below is unchanged -- ``add_expected_count_by_era`` never inspects
+# its keys -- so this adds no second code path through the fitting itself.
+POOLED = "pooled"
+serves_pooled = f"curated_{POOLED}" in input_keys
+era_keys = sorted(k for k in input_keys if k.startswith("curated_") and k != f"curated_{POOLED}")
+if serves_pooled and era_keys:
+    raise ValueError(
+        f"input carries both the pooled training frame and per-era ones "
+        f"({era_keys}). Exactly one of the two dispatches must be in force: "
+        f"supplying both would fit models that nothing routes to, and which "
+        f"of them served a clade would depend on iteration order."
+    )
+
 train_by_era = {}
+if serves_pooled:
+    train_by_era[POOLED] = load_module.load_curated_muts(
+        snakemake.input[f"curated_{POOLED}"]
+    )
+    log(
+        f"Loaded {len(train_by_era[POOLED])} curated mutations for the POOLED "
+        f"fit from {snakemake.input[f'curated_{POOLED}']}; it serves every "
+        f"clade at this cutoff"
+    )
 for era_name in era_mod.ERAS:
     key = f"curated_{era_name}"
     if key in input_keys:
@@ -83,7 +108,9 @@ for era_name in era_mod.ERAS:
         )
 unexpected = sorted(
     k for k in input_keys
-    if k.startswith("curated_") and k[len("curated_"):] not in era_mod.ERAS
+    if k.startswith("curated_")
+    and k[len("curated_"):] not in era_mod.ERAS
+    and k[len("curated_"):] != POOLED
 )
 if unexpected:
     raise ValueError(
@@ -93,9 +120,9 @@ if unexpected:
     )
 if not train_by_era:
     raise ValueError(
-        f"no per-era curated training inputs were supplied (inputs: "
-        f"{sorted(input_keys)}). Expected at least one of "
-        f"{[f'curated_{e}' for e in era_mod.ERAS]}."
+        f"no curated training inputs were supplied (inputs: "
+        f"{sorted(input_keys)}). Expected ``curated_{POOLED}`` or at least one "
+        f"of {[f'curated_{e}' for e in era_mod.ERAS]}."
     )
 log(f"Eras with training data: {sorted(train_by_era)}")
 
@@ -114,8 +141,16 @@ log(f"Processing {len(clades)} clades: {list(clades)}")
 
 # Report the dispatch before running it: a misrouted clade produces a plausible
 # expected_count, so which model served which clade has to be inspectable.
-for era_name, era_clades in sorted(era_mod.partition_clades(clades).items()):
-    log(f"  era {era_name!r} serves {len(era_clades)} clades: {era_clades}")
+if serves_pooled:
+    log(f"  POOLED model serves all {len(clades)} clades: {sorted(clades)}")
+    # Still partitioned and logged, so the record shows which clades *would*
+    # have gone to which era -- the reason this cutoff is pooled is that one of
+    # those partitions is too thin to fit well, and that is worth reading.
+    for era_name, era_clades in sorted(era_mod.partition_clades(clades).items()):
+        log(f"    (era {era_name!r} would have taken {len(era_clades)}: {era_clades})")
+else:
+    for era_name, era_clades in sorted(era_mod.partition_clades(clades).items()):
+        log(f"  era {era_name!r} serves {len(era_clades)} clades: {era_clades}")
 
 # One fit per era, each clade served by its own era's model. era_for_clade
 # raises on an unmapped clade -- never a positional slice (#137), never a
@@ -124,7 +159,7 @@ rates_module.add_expected_count_by_era(
     train_by_era=train_by_era,
     count_df=counts_df,
     clades=clades,
-    era_of_clade=era_mod.era_for_clade,
+    era_of_clade=(lambda clade: POOLED) if serves_pooled else era_mod.era_for_clade,
     lightswitch_boundaries=lightswitch_boundaries,
     log=log,
 )

@@ -132,7 +132,10 @@ def _normalize_trees(cfg):
     # Overrides a *top-level* config key rather than one inside
     # qc_filter_options, so it is merged separately below. Per-tree because the
     # cutoffs a tree can carry are bounded by its own max_leaf_date (#149).
-    TREE_OVERRIDABLE_KEYS = ("pcp_date_cutoffs",)
+    # ``neutral_model_era_split_from`` joins it for the same reason: when a
+    # tree's eras become separately estimable is a property of that tree's
+    # sequencing history, not of the run (#167).
+    TREE_OVERRIDABLE_KEYS = ("pcp_date_cutoffs", "neutral_model_era_split_from")
     allowed_keys = {
         *REQUIRED_TREE_KEYS,
         *QC_OVERRIDABLE_KEYS,
@@ -198,6 +201,17 @@ def _normalize_trees(cfg):
             qc["min_leaf_date"],
             qc.get("max_leaf_date"),
             label,
+        )
+        # Parsed here, with the rest of the per-tree dates, so a malformed value
+        # names its config key instead of surfacing later as a silent
+        # comparison against a string. ``None`` means "always split by era",
+        # which is every config that does not set it.
+        split_from = entry.get("neutral_model_era_split_from")
+        entry["neutral_model_era_split_from"] = (
+            None if split_from is None
+            else cutoffs_mod.parse_cutoff(
+                split_from, f"trees.{label}.neutral_model_era_split_from"
+            )
         )
         normalized[label] = entry
     return normalized
@@ -1268,6 +1282,15 @@ def curated_counts_by_era_inputs(wildcards):
     """
     outdir = tree_outdir(wildcards.tree)
     cut_dir = cut_dir_of(wildcards)
+    if serves_pooled(wildcards):
+        # One frame, serving every clade. The per-era tables are still fitted
+        # and still shipped at this cutoff -- ``neutral_model_drift.csv`` needs
+        # them to report how far the thin fit sits from the full tree's, which
+        # is the evidence for serving pooled here in the first place. What this
+        # decides is only which model is *consumed*, and
+        # ``glm/{cut_dir}era_fit_summary.csv`` records it per era so a
+        # downstream consumer reads the choice rather than re-deriving it.
+        return {"curated_pooled": os.path.join(outdir, f"glm/{cut_dir}curated_counts.csv")}
     return {
         f"curated_{era}": os.path.join(
             outdir, f"glm/{cut_dir}curated_counts_{era}.csv"
@@ -1386,6 +1409,41 @@ def cutoff_of(wildcards):
     if not cut_dir:
         return None
     return cut_dir[len(cutoffs_mod.CUTOFF_DIR_PREFIX):].rstrip("/")
+
+
+def serves_pooled(wildcards):
+    """Does this invocation serve every clade from the *pooled* fit? (#167)
+
+    True only at a date cutoff strictly before the tree's
+    ``neutral_model_era_split_from``. The full-tree path and every subsampling
+    arm always split by era, because neither is short of data: an arm thins a
+    corpus collected before the same date and reads the full tree's model
+    anyway.
+
+    **Why a cutoff may be better served by one pooled model than by two era
+    models.** Splitting by era buys the Omicron spectrum and costs estimation
+    precision, and early in the pandemic the cost dominates. Measured on the
+    public tree: across the whole tree the two era models differ by a median
+    factor of 0.97 with 12 of 384 rates beyond 2x, so the split is a real but
+    modest effect -- while the Omicron model refitted at ``2022-01-01``, on
+    71,250 curated mutations, differs from the full tree's Omicron model at
+    **175** of 384 rates. The split's own signal is an order of magnitude
+    smaller than the noise it introduces there. That cutoff's pooled fit has
+    2,581,275 mutations and lands within 10 of 384, so it is both the
+    better-estimated model and one a forecaster standing at that date could
+    actually have built.
+
+    This is deliberately **not** a fallback to the full tree's model, which
+    would be better estimated still and would hand a 2021 cutoff a model fitted
+    on sequences through 2026 -- the leak EPIC #162 exists to close.
+    """
+    cutoff = cutoff_of(wildcards)
+    if cutoff is None:
+        return False
+    split_from = tree_cfg(wildcards.tree)["neutral_model_era_split_from"]
+    if split_from is None:
+        return False
+    return cutoffs_mod.parse_cutoff(cutoff, "pcp_date_cutoffs") < split_from
 
 
 def neutral_model_clades(wildcards):
@@ -3100,6 +3158,12 @@ rule era_fit_summary:
     because deciding which eras exist means resolving the ``get_clades``
     checkpoint per tree, and ``rule all`` has no ``{tree}`` wildcard to resolve
     it with.
+
+    Since #167 it also records, per era, **which model serves that era's
+    clades** -- its own refit, or this cutoff's pooled fit. The per-era tables
+    are built either way, so the file is the only place that distinction is
+    written down, and a consumer that trains on a cutoff reads it rather than
+    assuming the era table beside it is the one to use.
     """
     input:
         era_rate_table_inputs
@@ -3112,7 +3176,12 @@ rule era_fit_summary:
         # still partitioned into every era the full tree has -- which the
         # script's own cross-check turns into a hard ValueError (#165).
         clades=neutral_model_clades,
-        cut_dir=cut_dir_of
+        cut_dir=cut_dir_of,
+        # Which model actually serves this cutoff's clades (#167). Recorded
+        # rather than left to a consumer to re-derive from the config: the rule
+        # that *decides* it is ``serves_pooled``, and a second implementation
+        # downstream is a second thing to keep in step.
+        serves_pooled=serves_pooled
     resources:
         # Reads only the per-era table basenames, not their contents.
         mem_mb=2000,

@@ -27,11 +27,19 @@ roster, which is why the Snakefile passes ``neutral_model_clades`` rather than
 cutoff would partition into eras whose tables the DAG correctly never built, and
 the cross-check above would raise on a correct run.
 
-The ``source`` column is ``refit`` or ``absent`` and is, in this issue, exactly
-the ``fitted`` boolean restated. It is written anyway because i3 adds a third
-value for a cell served by a substitute model, and a consumer keyed on a
-two-valued string extends without a schema change where one keyed on a boolean
-does not.
+The ``source`` column is ``refit`` or ``absent``, and is exactly the ``fitted``
+boolean restated. #165 expected i3 to add a third value here for a substituted
+cell; it does not, because what i3 settled is not a substitution. At a cutoff
+before ``neutral_model_era_split_from`` the per-era tables are still fitted and
+still shipped -- ``neutral_model_drift.csv`` needs them -- so ``source`` would
+say ``refit`` for them truthfully while a consumer still must not use them.
+
+That is a second, independent fact, so it gets its own column:
+``serving_model`` is ``own_era`` where an era's clades are served by that era's
+refit, ``pooled`` where they are served by this cutoff's clade-pooled fit, and
+empty for an era with no clades to serve. A consumer picking a neutral model
+for a cutoff reads this column; the presence of a per-era table beside it does
+not mean that table is the one to use.
 """
 
 import os
@@ -44,6 +52,7 @@ clades = list(snakemake.params.clades)
 # path columns below name files relative to the tree's output root, so they must
 # carry it or every cutoff's summary would point at the full tree's tables.
 cut_dir = getattr(snakemake.params, "cut_dir", "") or ""
+serves_pooled = bool(getattr(snakemake.params, "serves_pooled", False))
 log_file = snakemake.log[0] if hasattr(snakemake, "log") and snakemake.log else None
 
 
@@ -110,6 +119,9 @@ for era_name in era_mod.ERAS:
             "n_clades": len(era_clades),
             "clades": ";".join(era_clades),
             "source": "refit" if fitted else "absent",
+            "serving_model": (
+                "" if not era_clades else ("pooled" if serves_pooled else "own_era")
+            ),
             "master_table": (
                 f"glm/{cut_dir}master_table_{era_name}.csv" if fitted else ""
             ),
@@ -119,7 +131,11 @@ for era_name in era_mod.ERAS:
         }
     )
     if fitted:
-        log(f"  FITTED  {era_name}: {len(era_clades)} clades -> {era_clades}")
+        served = "this cutoff's POOLED fit" if serves_pooled else "its own refit"
+        log(
+            f"  FITTED  {era_name}: {len(era_clades)} clades -> {era_clades}; "
+            f"served by {served}"
+        )
     else:
         log(
             f"  SKIPPED {era_name}: no clades on this tree, so no rate table is "

@@ -153,13 +153,32 @@ resting on the full tree's observed counts, and would not have run at all --
 `eras_present` is cutoff-aware, so a cutoff with no Omicron clades supplies no
 Omicron model while the full tree's grid still carries Omicron clades.
 
-**Nothing is substituted for a thinly-fitted (cutoff, era) cell.** Every cell is
-served by its own refit. [#166](https://github.com/matsengrp/mat-pcp/issues/166)
-removed the sign problem that made substitution look obligatory, and what
-remains is thinness rather than invalidity; substituting the full tree's model
-would hand a 2021 cutoff a model fitted on sequences through 2026, which is the
-leak this EPIC exists to close. `glm/neutral_model_drift.csv` discloses the
-thinness instead. Two readings of it matter to a consumer: **correlation does
+**Nothing from the full tree is ever substituted**, at any cutoff. Substituting
+the full tree's model for a thin cell would hand a 2021 cutoff a model fitted on
+sequences through 2026, which is the leak this EPIC exists to close.
+
+**New config key `neutral_model_era_split_from`** (per-tree, nullable; `null`
+reproduces the previous behaviour). A cutoff strictly before this date serves
+*every* clade from that cutoff's own **pooled** fit rather than from its per-era
+fits. Everything stays pre-cutoff: this trades the era covariate for estimation
+precision, it does not reach forward in time. The production config sets
+`2022-06-01`, measured: across the whole public tree the two era models differ by
+a median factor of 0.97 with 12 of 384 rates beyond 2x, while the Omicron model
+refitted at `2022-01-01` on 71,250 curated mutations differs from the full tree's
+Omicron model at **175** of 384 rates, with a dynamic range of 42x against the
+full tree's 1860x. The split's own signal is an order of magnitude smaller than
+the noise it introduces there; that cutoff's pooled fit has 2,581,275 mutations
+and lands within 10 of 384. On the shipped ladder the key changes exactly one
+cutoff: at `2021-01-01` and `2021-07-01` every clade is pre-Omicron so pooled and
+per-era are the same table, and from `2022-07-01` on the Omicron refit is sound.
+
+**`glm/{cut_dir}era_fit_summary.csv` gains a `serving_model` column** —
+`own_era`, `pooled`, or empty for an era with no clades. The per-era tables are
+still fitted and shipped at a pooled cutoff (`neutral_model_drift.csv` needs
+them), so their presence does not mean they are the model to use. `source` stays
+`refit`/`absent` and says what was *built*; `serving_model` says what should be
+*consumed*. **A downstream trainer that builds per-era neutral archives from
+`glm/upto_{cutoff}/master_table_{era}.csv` must consult it.** Two readings of it matter to a consumer: **correlation does
 not separate the cells** -- every refit is >= 0.98 against the full tree, so a
 correlation threshold would accept everything -- while **per-parameter movement
 does**. On the public tree `2022-01-01 x omicron` moves 175 of 384 parameters by

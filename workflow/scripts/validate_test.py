@@ -1127,6 +1127,114 @@ def validate_orf1b_founder_slice(output_dir):
     return differences, summary
 
 
+def validate_serving_model(output_dir):
+    """``era_fit_summary.csv`` says which model serves each era's clades (#167).
+
+    A cutoff before ``neutral_model_era_split_from`` serves every clade from its
+    own pooled fit, while still fitting and shipping the per-era tables that
+    ``neutral_model_drift.csv`` measures. So the per-era tables being *present*
+    says nothing about whether they are the ones to use, and ``serving_model``
+    is the only place that distinction is written down. A downstream trainer
+    reads it to decide which neutral archive to build, which makes it a
+    published contract rather than a diagnostic.
+
+    Four properties, each silent on its own:
+
+    1. **The column exists in every summary**, so a consumer never has to guess
+       what its absence means on an older tree.
+    2. **It is empty exactly when the era has no clades.** An era with clades and
+       no serving model is a hole; an empty era with one names a model for
+       nothing.
+    3. **The full tree never says ``pooled``.** Pooling is a response to a thin
+       cutoff; the full tree is the thing cutoffs are thin *relative to*, so a
+       pooled full tree means the cutoff test leaked onto the full-tree path.
+    4. **One cutoff speaks with one voice.** The choice is a property of the
+       cutoff, not of an era, so two eras of one cutoff disagreeing means it was
+       derived per-era somewhere instead of from ``serves_pooled``.
+
+    Then the anti-vacuity check that matters: **both values must appear across
+    the run**. ``config_test_data.yaml`` sets the key so that ``2021-06-01`` is
+    pooled and ``2022-06-01`` is not, so a run where every row says ``own_era``
+    means the config key never reached the DAG -- which is exactly how this
+    feature would fail, since on this single-era tree the pooled and per-era
+    curated tables are byte-identical and no output would move.
+    """
+    import pandas as pd
+
+    diffs = []
+    summaries = {}
+    full = os.path.join(output_dir, "glm/era_fit_summary.csv")
+    if os.path.isfile(full):
+        summaries["full_tree"] = full
+    glm_dir = os.path.join(output_dir, "glm")
+    if os.path.isdir(glm_dir):
+        for name in sorted(os.listdir(glm_dir)):
+            if not name.startswith("upto_"):
+                continue
+            path = os.path.join(glm_dir, name, "era_fit_summary.csv")
+            if os.path.isfile(path):
+                summaries[name] = path
+    if not summaries:
+        return [], ""
+
+    ALLOWED = {"own_era", "pooled", ""}
+    seen = set()
+    for label, path in summaries.items():
+        df = pd.read_csv(path, keep_default_na=False)
+        if "serving_model" not in df.columns:
+            diffs.append(
+                f"{label}: era_fit_summary.csv has no serving_model column, so "
+                f"a consumer cannot tell which neutral model this cutoff's "
+                f"clades are served by"
+            )
+            continue
+        values = [str(v) for v in df["serving_model"]]
+        bad = sorted({v for v in values if v not in ALLOWED})
+        if bad:
+            diffs.append(
+                f"{label}: serving_model carries {bad}, not one of "
+                f"{sorted(ALLOWED)}"
+            )
+        for _, row in df.iterrows():
+            has_clades = int(row["n_clades"]) > 0
+            served = str(row["serving_model"])
+            if has_clades and not served:
+                diffs.append(
+                    f"{label}: era {row['era']!r} has {row['n_clades']} clades "
+                    f"but no serving_model, so nothing says which fit serves them"
+                )
+            if not has_clades and served:
+                diffs.append(
+                    f"{label}: era {row['era']!r} has no clades yet names "
+                    f"serving_model {served!r}"
+                )
+        non_empty = {v for v in values if v}
+        if len(non_empty) > 1:
+            diffs.append(
+                f"{label}: eras disagree on serving_model ({sorted(non_empty)}). "
+                f"The choice is a property of the cutoff, so it must be the same "
+                f"for every era of one summary"
+            )
+        if label == "full_tree" and "pooled" in non_empty:
+            diffs.append(
+                "the full tree's era_fit_summary.csv says serving_model "
+                "'pooled'. Pooling answers a thin cutoff; the full-tree path "
+                "must always split by era"
+            )
+        seen |= non_empty
+
+    note = (
+        f"{len(summaries)} era summary/summaries, serving_model values "
+        f"{sorted(seen) if seen else 'none'}"
+    )
+    if seen and seen != {"own_era", "pooled"}:
+        note += (
+            " -- VACUOUS: only one value appears, so this run does not "
+            "distinguish the pooled path from the per-era one"
+        )
+    return diffs, note
+
+
 def validate_era_rate_tables(output_dir):
     """Check the per-era neutral rate tables against the run's own era summary.
 
@@ -3152,6 +3260,7 @@ def main():
     glm_syn_diffs, glm_syn_summary = validate_glm_synonymous_training(output_dir)
     codon_bg_diffs, codon_bg_summary = validate_founder_codon_background(output_dir)
     era_diffs, era_summary = validate_era_rate_tables(output_dir)
+    serving_diffs, serving_summary = validate_serving_model(output_dir)
     censor_diffs, censor_summary = validate_censor_table(output_dir)
     nt_mask_diffs, nt_mask_summary = validate_masked_nt_sites(output_dir)
     superset_diffs, superset_summary = validate_nt_filter_superset(output_dir)
@@ -3162,6 +3271,7 @@ def main():
     differences += (
         site_mask_diffs + mut_mask_diffs + reversion_diffs + global_mask_diffs
         + orf1ab_diffs + orf1b_diffs + glm_syn_diffs + codon_bg_diffs + era_diffs
+        + serving_diffs
         + censor_diffs + nt_mask_diffs + superset_diffs + gzip_diffs
         + rtt_diffs + cutoff_diffs + arm_diffs
     )
@@ -3204,6 +3314,8 @@ def main():
             print(f"  - {codon_bg_summary}")
         if era_summary:
             print(f"  - Era rate tables: {era_summary}")
+        if serving_summary:
+            print(f"  - Serving model: {serving_summary}")
         if censor_summary:
             print(f"  - {censor_summary}")
         if nt_mask_summary:

@@ -164,6 +164,16 @@ pcp_date_cutoffs:
   - "2021-06-01"
   - "2022-06-01"
 
+# Exercises the pooled-serving path of #167 without changing a single output.
+# This tree's three clades (19A/19B/20A) are all pre-Omicron, so its pooled and
+# pre-Omicron curated tables are byte-identical -- the validator asserts that
+# -- and `2021-06-01` therefore produces the same fitness estimates whichever
+# model serves it. That degeneracy is the point: it proves the wiring resolves
+# and the dispatch runs, while any change to the numbers would be a bug. The
+# two-era behaviour, which this tree cannot reach, is covered by
+# `tests/test_era_rate_dispatch.py::check_real_expected_counts_script_serves_pooled`.
+neutral_model_era_split_from: "2022-01-01"
+
 # Clade-subsampling arms (#151). Two arms, neither vacuous.
 clade_subsamples:
   # The three CI clades are 19A (2 samples), 19B (5) and 20A (46), so both cap

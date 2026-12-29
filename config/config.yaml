@@ -234,6 +234,33 @@ pcp_date_cutoffs:
   - "2025-01-01"
   - "2025-07-01"
 
+# Cutoffs strictly before this date serve every clade from that cutoff's
+# *pooled* neutral fit rather than from its per-era fits (#167). Set to null to
+# always split by era. The per-era tables are still fitted and shipped at such a
+# cutoff -- `glm/neutral_model_drift.csv` needs them -- so this decides only
+# which model is consumed, and `glm/upto_{cutoff}/era_fit_summary.csv` records
+# the choice per era in its `serving_model` column.
+#
+# Why 2022-06-01 on this tree. Splitting by era buys the Omicron spectrum and
+# costs estimation precision, and before mid-2022 the cost dominates. Across
+# the whole tree the two era models differ by a median factor of 0.97 with 12
+# of 384 rates beyond 2x -- real, but modest. The Omicron model refitted at
+# `2022-01-01`, on 71,250 curated mutations, differs from the full tree's
+# Omicron model at **175** of 384 rates, with a dynamic range of 42x against
+# the full tree's 1860x: the split's own signal is an order of magnitude
+# smaller than the noise it introduces there. That cutoff's pooled fit has
+# 2,581,275 mutations, a range of 1388x, and lands within 10 of 384 rates of
+# the full tree's Omicron model -- better estimated than the thin era fit and,
+# unlike the full tree's model, built only from sequences collected before the
+# cutoff.
+#
+# The boundary bites exactly once on this ladder. At `2021-01-01` and
+# `2021-07-01` every clade is pre-Omicron, so the pooled and per-era frames are
+# the same table and the choice is a no-op; from `2022-07-01` on the Omicron
+# era carries 1,297,355 curated mutations and its own refit is sound (rarest
+# rate quartile within 1.15x). So `2022-01-01` is the only cutoff this changes.
+neutral_model_era_split_from: "2022-06-01"
+
 # Drop a sample from a cutoff set when its chronumental *predicted* date lands
 # more than this many days after the cutoff (#149). Set to null to disable.
 #
