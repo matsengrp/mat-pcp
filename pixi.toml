@@ -42,3 +42,7 @@ numpy = ">=1.24,<3"
 altair = ">=5,<6"
 # altair's `.save()` for png/svg goes through vl-convert.
 vl-convert-python = ">=1.6"
+# `notebooks/neutral_rate_cutoff_scatters.py` reads config/config.yaml to learn
+# which cutoffs serve a pooled neutral model. yaml arrives transitively via
+# snakemake, which is exactly how altair went undeclared above; name it.
+pyyaml = ">=6,<7"

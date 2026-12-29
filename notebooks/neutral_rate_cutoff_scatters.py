@@ -5,19 +5,24 @@ before it. This notebook draws that model against the full tree's, one panel
 per cutoff: **x is the full-tree rate, y is the cutoff's**, both on a log
 scale, with y = x dashed through them.
 
+**These are the rates a consumer reads, not every rate that was fitted.** Which
+table serves a clade is a property of the cutoff, not of the era: a cutoff
+before ``neutral_model_era_split_from`` serves every clade from its single
+pooled fit, so that one table is the y axis for both eras. On the public tree
+that covers ``2021-01-01`` and ``2021-07-01``, which have no Omicron clades to
+fit, and ``2022-01-01``, which fits two era tables and serves neither -- its
+Omicron table exists and is measured but is too thin to consume, which is the
+whole reason the split date is set where it is. Those three panels therefore
+draw 384 y-values twice, against two different sets of x-values. That is the
+honest picture: the cutoff has one model and the full tree has two.
+
 **Every point from both eras is in one correlation.** A rate table is 384 rows
 (12 mutation types x 16 motifs x 2 unpaired states, post-light-switch), and
-each cutoff contributes its pre-Omicron and Omicron tables against the full
-tree's matching ones, joined on ``(mut_type, motif, unpaired)`` -- 768 points
-per panel. Era is colour, not a facet, because the question here is how far the
-whole model has moved, not which era moved it.
-
-**Two cutoffs have no Omicron table at all.** At ``2021-01-01`` and
-``2021-07-01`` every clade is pre-Omicron, so the pipeline fits one table
-rather than two, and that single table stands in for both eras on both sides of
-the join. Those panels' two colours are therefore the same 384 y-values plotted
-against two different sets of x-values, which is the honest reading: the cutoff
-has one model and the full tree has two.
+each cutoff contributes the table serving each era against the full tree's
+matching one, joined on ``(mut_type, motif, unpaired)`` -- 768 points per
+panel. The full tree always splits by era: it is never short of data, so the
+split date does not apply to it. Era is colour, not a facet, because the
+question is how far the whole model has moved, not which era moved it.
 
 **Why the log scale is not cosmetic.** The full tree's rates span 1860x, so on
 a linear axis every point but the largest handful collapses into the corner and
@@ -26,20 +31,33 @@ a neutral rate enters the DASM's whichmut loss through its logarithm, so a
 constant *ratio* is the error that matters, and on these axes that is a
 constant vertical offset.
 
-**Read the spread, not the r.** The correlations run 0.87 to 1.000 and the
-ordering is informative, but a panel can sit at r = 0.99 while a third of its
-points are off by more than 2x -- `glm/neutral_model_drift.csv` carries exactly
-that case. What the scatter shows and a correlation cannot is *which* points
-move: at ``2022-01-01`` the Omicron arm bends above the line at the low end,
-which is the thin fit's rarest contexts being pulled up toward the GLM's
-half-count floor rather than anything biological.
+**Read the spread, not the r.** The correlations run 0.955 to 1.000, and the
+ordering is informative, but r is a poor guide to whether a model is usable:
+``2021-01-01`` sits at 0.955 with 203 of its 768 points beyond 2x, and
+``2022-01-01`` at 0.994 with 10. What the scatter shows and a correlation
+cannot is *which* points move, and which way. Every point beyond 2x at every
+cutoff here moves **upward**, and they are the rarest contexts: a thin corpus
+cannot resolve a rate below its own half-count floor, so the low end of the
+panel lifts off the diagonal. That is an artefact of corpus size rather than a
+shift in the mutation process, and it is the specific way a short corpus
+flatters rare mutation types.
 
-**A caveat on 2022-01-01 specifically.** That cutoff *fits* both era tables and
-they are what this notebook plots, but it is not what the pipeline *serves*:
-``neutral_model_era_split_from: "2022-06-01"`` means its clades are served by
-the pooled fit instead, precisely because the Omicron table drawn here is too
-thin to trust. So its Omicron panel shows a model that exists and is measured
-but is not consumed. The pooled series is drawn alongside it for that reason.
+**What this deliberately does not draw.** A pooled cutoff still fits per-era
+tables, and they are not here, because nothing reads them.
+``glm/neutral_model_drift.csv`` measures them, and the contrast is the point:
+at ``2022-01-01`` the Omicron table that cutoff fits but does not serve has
+175 of its 384 rates beyond 2x from the full tree's Omicron model, against 10
+of 768 for the pooled table it serves instead. Note also that the drift
+table's ``pearson_r`` is computed on raw rates and scores that thin fit
+(0.9931) *above* the pooled one (0.9876); rank a fit by ``n_params_over_2x``,
+not by that column.
+
+**Where the serving rule is read from.** ``glm/<cutoff>/era_fit_summary.csv``
+carries a ``serving_model`` column and is authoritative wherever it exists. It
+is written by the fitness chain, so on a tree whose fitness chain has not run
+the notebook falls back to the configured ``neutral_model_era_split_from``,
+which is the rule that file is written from. The table below says which source
+each cutoff used.
 
 Run with:
 
@@ -54,12 +72,14 @@ app = marimo.App(width="medium")
 
 @app.cell
 def _():
+    import datetime as dt
     import os
 
     import altair as alt
     import marimo as mo
     import numpy as np
     import pandas as pd
+    import yaml
 
     # A rate table's identity columns. The 384 rows are one per (type, motif,
     # unpaired) on the post-light-switch side of the boundary, which is the
@@ -68,11 +88,15 @@ def _():
     GRID_ROWS = 384
     ERAS = ["pre_omicron", "omicron"]
 
+    # Where the serving rule is configured. Relative to the repo root, as the
+    # output root below is, so the notebook is run from there.
+    CONFIG_PATH = "config/config.yaml"
+
     # Vega-Lite's default row cap. These panels are 10 x 768 = 7,680 rows, so
     # the cap has to come off explicitly or the chart silently truncates.
     alt.data_transformers.disable_max_rows()
 
-    return ERAS, GRID_ROWS, KEY, alt, mo, np, os, pd
+    return CONFIG_PATH, ERAS, GRID_ROWS, KEY, alt, dt, mo, np, os, pd, yaml
 
 
 @app.cell
@@ -135,28 +159,67 @@ def _(mo, os, output_dir, pd):
 
 
 @app.cell
-def _(ERAS, GRID_ROWS, KEY, cutoffs, mo, np, os, pd, root):
-    def rates_path(root_dir, cutoff, era):
-        """This arm's rate table for ``era``, or its pooled one if it has none.
+def _(CONFIG_PATH, ERAS, GRID_ROWS, KEY, cutoffs, dt, mo, np, os, pd, root, yaml):
+    def split_date_from_config(path=CONFIG_PATH):
+        """The date before which a cutoff serves every clade from one fit."""
+        if not os.path.isfile(path):
+            return None
+        value = (yaml.safe_load(open(path)) or {}).get("neutral_model_era_split_from")
+        # fromisoformat rather than a string compare: a malformed value should
+        # raise here, not silently mis-order the cutoffs against it.
+        return None if value is None else dt.date.fromisoformat(str(value))
 
-        A cutoff with no clades in an era fits a single table rather than two,
-        and that table serves both eras here. Returning the path (not the
-        frame) keeps *which file was used* visible to the caller, which the
-        ``pooled`` column below reports.
+    def serves_pooled(root_dir, cutoff, split_date):
+        """Does ``cutoff`` serve every clade from its pooled fit, and how do we know?
+
+        ``era_fit_summary.csv`` records what the pipeline actually served and
+        is authoritative where it exists. Where it does not -- a tree built
+        before #167, or one whose fitness chain has not run -- fall back to the
+        configured split date, which is the rule that file is written from.
+        """
+        summary = os.path.join(
+            root_dir, "glm", f"upto_{cutoff}", "era_fit_summary.csv"
+        )
+        if os.path.isfile(summary):
+            served = set(pd.read_csv(summary)["serving_model"].dropna())
+            return "pooled" in served, "era_fit_summary.csv"
+        if split_date is None:
+            raise ValueError(
+                f"{cutoff} has no glm/upto_{cutoff}/era_fit_summary.csv and "
+                f"{CONFIG_PATH} carries no neutral_model_era_split_from, so "
+                f"which model serves this cutoff cannot be determined. Run the "
+                f"notebook from the repo root, or point it at a tree whose "
+                f"fitness chain has run."
+            )
+        return dt.date.fromisoformat(cutoff) < split_date, "config"
+
+    def rates_path(root_dir, cutoff, era, pooled):
+        """The rate table that *serves* ``era`` on this arm.
+
+        ``pooled`` says the arm serves every clade from its single fit, so that
+        table is what a consumer reads for both eras. Otherwise the per-era
+        table is, falling back to the pooled one where the era has no clades
+        here and only one table was fitted. Returning the path (not the frame)
+        keeps *which file was read* visible to the caller, which the
+        ``served_pooled`` column below reports.
         """
         sub = "" if cutoff is None else f"upto_{cutoff}/"
         per_era = os.path.join(root_dir, f"{sub}rates_table_{era}.csv")
-        if os.path.isfile(per_era):
+        if not pooled and os.path.isfile(per_era):
             return per_era, False
         return os.path.join(root_dir, f"{sub}rates_table.csv"), True
 
     def load_pairs(root_dir, cutoff_list):
         """One tidy frame: a row per (cutoff, era, grid cell)."""
-        rows = []
+        split_date = split_date_from_config()
+        rows, sources = [], {}
         for cutoff in cutoff_list:
+            pooled, sources[cutoff] = serves_pooled(root_dir, cutoff, split_date)
             for era in ERAS:
-                full_path, full_pooled = rates_path(root_dir, None, era)
-                cut_path, cut_pooled = rates_path(root_dir, cutoff, era)
+                # The full tree always splits by era: it is never short of
+                # data, so the split date does not apply to it.
+                full_path, full_pooled = rates_path(root_dir, None, era, False)
+                cut_path, cut_pooled = rates_path(root_dir, cutoff, era, pooled)
                 full = pd.read_csv(full_path).rename(columns={"rate": "full_rate"})
                 cut = pd.read_csv(cut_path).rename(columns={"rate": "cutoff_rate"})
                 # one_to_one: a duplicated grid cell on either side would
@@ -172,13 +235,13 @@ def _(ERAS, GRID_ROWS, KEY, cutoffs, mo, np, os, pd, root):
                     )
                 joined["cutoff"] = cutoff
                 joined["era"] = era
-                joined["pooled"] = cut_pooled or full_pooled
+                joined["served_pooled"] = cut_pooled
                 rows.append(joined)
-        return pd.concat(rows, ignore_index=True)
+        return pd.concat(rows, ignore_index=True), sources
 
     mo.stop(not cutoffs, mo.md("*Nothing to plot.*"))
 
-    pairs = load_pairs(root, cutoffs)
+    pairs, serving_source = load_pairs(root, cutoffs)
 
     # Log scale and a log-space correlation both need strictly positive rates.
     # Since #166 they are positive by construction, so this is a check on the
@@ -194,11 +257,18 @@ def _(ERAS, GRID_ROWS, KEY, cutoffs, mo, np, os, pd, root):
     pairs["log_ratio"] = np.log(pairs["cutoff_rate"] / pairs["full_rate"])
     pairs["fold_change"] = np.exp(np.abs(pairs["log_ratio"]))
 
-    mo.md(
-        f"**{len(pairs):,} points**: {len(cutoffs)} cutoff(s) x {len(ERAS)} era(s) "
-        f"x {GRID_ROWS} grid cells."
+    _pooled_cutoffs = sorted(
+        pairs.loc[pairs["served_pooled"], "cutoff"].unique()
     )
-    return (pairs,)
+    _sources = sorted(set(serving_source.values()))
+    mo.md(
+        f"**{len(pairs):,} points**: {len(cutoffs)} cutoff(s) x {len(ERAS)} "
+        f"era(s) x {GRID_ROWS} grid cells.\n\n"
+        f"Served from the **pooled** fit: "
+        + (", ".join(f"`{c}`" for c in _pooled_cutoffs) or "none")
+        + f". Serving rule read from: {', '.join(f'`{s}`' for s in _sources)}."
+    )
+    return pairs, serving_source
 
 
 @app.cell
@@ -211,12 +281,17 @@ def _(mo):
     rates the thin `2022-01-01` Omicron fit *above* the pooled fit that
     replaces it. `median |ln ratio|` and `n > 2x` are what separate the
     cells.
+
+    `serving` says which table a consumer reads at that cutoff -- one pooled
+    fit for every clade, or one per era -- and `rule_from` says whether that
+    came from the pipeline's own `era_fit_summary.csv` or from the configured
+    split date.
     """)
     return
 
 
 @app.cell
-def _(mo, np, pairs, pd):
+def _(mo, np, pairs, pd, serving_source):
     def cutoff_stats(frame):
         rows = []
         for cutoff, grp in frame.groupby("cutoff", sort=True):
@@ -236,10 +311,21 @@ def _(mo, np, pairs, pd):
                     "median_abs_ln_ratio": np.median(np.abs(grp["log_ratio"])),
                     "p95_abs_ln_ratio": np.percentile(np.abs(grp["log_ratio"]), 95),
                     "n_over_2x": int((grp["fold_change"] > 2).sum()),
-                    "eras_pooled": ";".join(
-                        sorted(grp.loc[grp["pooled"], "era"].unique())
-                    )
-                    or "-",
+                    # What a consumer reads at this cutoff, which is the whole
+                    # point of the comparison: a cutoff before the configured
+                    # split date serves one fit to every clade, whether or not
+                    # it also fitted per-era tables.
+                    "serving": (
+                        "pooled"
+                        if grp["served_pooled"].all()
+                        else "per-era"
+                        if not grp["served_pooled"].any()
+                        else "mixed: "
+                        + ";".join(
+                            sorted(grp.loc[grp["served_pooled"], "era"].unique())
+                        )
+                    ),
+                    "rule_from": serving_source[cutoff],
                 }
             )
         return pd.DataFrame(rows)
@@ -427,10 +513,13 @@ def _(alt, mo, pairs, pick, stats):
                 f"median |ln ratio| {row['median_abs_ln_ratio']:.3f}, "
                 f"{int(row['n_over_2x'])} rate(s) beyond 2x. "
                 + (
-                    f"Pooled table stands in for: **{row['eras_pooled']}**."
-                    if row["eras_pooled"] != "-"
-                    else "Both eras fitted separately."
+                    "Served by the **pooled** fit: one table for both eras."
+                    if row["serving"] == "pooled"
+                    else "Served **per era**: each era reads its own table."
+                    if row["serving"] == "per-era"
+                    else f"Served **{row['serving']}**."
                 )
+                + f" (rule from `{row['rule_from']}`)"
             ),
             alt.layer(_diag, _pts).properties(width=520, height=520),
         ]
