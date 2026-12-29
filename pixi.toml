@@ -36,3 +36,9 @@ setuptools = ">=65.0.0,<70"
 marimo = ">=0.9"
 matplotlib-base = ">=3.7,<4"
 numpy = ">=1.24,<3"
+# Vega-Lite charts. `notebooks/cap_arm_scatters.py` has imported altair since
+# #151 without it being declared, so that notebook's Vega panels could not run
+# in this environment; `notebooks/neutral_rate_cutoff_scatters.py` needs it too.
+altair = ">=5,<6"
+# altair's `.save()` for png/svg goes through vl-convert.
+vl-convert-python = ">=1.6"
