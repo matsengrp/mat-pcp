@@ -496,6 +496,20 @@ def cutoff_targets():
                 os.path.join(outdir, subdir, "rates_table.csv"),
                 os.path.join(outdir, "glm", subdir, "era_fit_summary.csv"),
             ]
+            # Counts-based fitness on that cutoff's own counts and its own
+            # neutral model (#167). These two aggregates are the chain's
+            # terminals -- naming them pulls in ``expected_counts_by_clade``
+            # and every per-clade file between -- so they are the same two
+            # paths ``results_files`` carries for the full tree and
+            # ``arm_targets`` for an arm.
+            targets += [
+                os.path.join(
+                    outdir, "fitness", subdir, "ntmut_fitness_aggregated.csv"
+                ),
+                os.path.join(
+                    outdir, "aamut_fitness", subdir, "all_aamut_fitness.csv"
+                ),
+            ]
             for gene in PCP_GENES:
                 targets += [
                     os.path.join(outdir, "pcps", gene, subdir, name)
@@ -1244,10 +1258,20 @@ def curated_counts_by_era_inputs(wildcards):
     two zip cleanly whichever way round they are, and swapping the era labels
     would fit each era's model and serve it to the other era's clades -- a
     plausible rate table, no error.
+
+    ``{cut_dir}`` is interpolated here for the same reason ``era_rate_table_inputs``
+    does it: the path is a literal, so it carries no wildcard of its own and a
+    cutoff would otherwise be served the **full tree's** training frames -- the
+    neutral model would be keyed by cutoff everywhere except where it is actually
+    consumed (#167). No ``{arm_dir}``: an arm reads the full tree's per-era
+    curated tables unchanged, which is the asymmetry argued above ``arm_dir_of``.
     """
     outdir = tree_outdir(wildcards.tree)
+    cut_dir = cut_dir_of(wildcards)
     return {
-        f"curated_{era}": os.path.join(outdir, f"glm/curated_counts_{era}.csv")
+        f"curated_{era}": os.path.join(
+            outdir, f"glm/{cut_dir}curated_counts_{era}.csv"
+        )
         for era in eras_present(wildcards)
     }
 
@@ -1271,14 +1295,23 @@ def per_clade_inputs(path_template, wildcards, extra_clades=()):
 
     Anything derived from a clade's **subtree** instead uses
     ``per_unit_clade_inputs``: a non-unit clade was never thinned, so it has no
-    arm subtree and requesting one would send it through the sampler. That is
-    also the helper that expands ``{cut_dir}``; a cutoff reaches this one only
-    through a template with no prefixes at all (``CLADE_FOUNDER_FASTA``), where
-    all it changes is *which clades* the fan-out spans (#163).
+    arm subtree and requesting one would send it through the sampler.
+
+    Both prefixes are expanded here since #167, when the fitness aggregates
+    gained ``{cut_dir}``. Before that a cutoff reached this helper only through a
+    template with no prefixes at all (``CLADE_FOUNDER_FASTA``), where all it
+    changed was *which clades* the fan-out spans -- so the docstring used to say
+    expanding ``{cut_dir}`` was ``per_unit_clade_inputs``' job alone. It is not:
+    the fitness chain is grid-derived, and a cutoff's aggregate must gather that
+    cutoff's per-clade files rather than the full tree's. ``path_clades`` already
+    routes a cutoff to its own roster and raises on a path carrying both
+    prefixes, so no path reaches here needing both expanded at once.
     """
     kwargs = {}
     if "{arm_dir}" in path_template:
         kwargs["arm_dir"] = arm_dir_of(wildcards)
+    if "{cut_dir}" in path_template:
+        kwargs["cut_dir"] = cut_dir_of(wildcards)
     return expand(
         path_template,
         tree=wildcards.tree,
@@ -3127,8 +3160,9 @@ def _neutral_model_manifest(wildcards):
     ``era`` is ``"pooled"`` for the clade-pooled table. ``source`` is ``refit``
     for a cell with a table, ``absent`` for an era with no clades at that cutoff
     (on the public tree: Omicron at the first two rungs, and nothing else).
-    There is deliberately no third value: choosing a *substitute* model for a
-    thinly-fitted cell is i3's, and this table is the evidence it chooses from.
+    There is deliberately no third value, and #167 settled that there will not
+    be one: nothing is substituted for a thinly-fitted cell, anywhere, so the
+    only two states a cell can be in are refitted and absent.
     """
     outdir = tree_outdir(wildcards.tree)
 
@@ -3181,10 +3215,23 @@ rule neutral_model_drift:
     wildcard, so the fan-out is built per tree -- the same shape as
     ``rule cutoff_pcp_summary``.
 
-    This is the deliverable EPIC #162 needs and does not have today: a cutoff's
-    model is either close enough to the full tree's to be used as-is, or it is
-    not, and that is a measurement rather than a judgement made in advance from
-    a date. i3 reads it to decide what should serve a thinly-fitted cell.
+    This is the deliverable EPIC #162 needed and did not have: a cutoff's model
+    is either close enough to the full tree's to be used as-is, or it is not,
+    and that is a measurement rather than a judgement made in advance from a
+    date.
+
+    What it is **not** is a selection rule. #167 settled that nothing is
+    substituted for a thinly-fitted cell: every ``(cutoff, era)`` is served by
+    its own refit, because substituting the full tree's model would hand a 2021
+    cutoff a model fitted on sequences through 2026 -- the leak EPIC #162 exists
+    to close, at the cutoffs where the forecasting question is most interesting.
+    This table discloses the thinness instead of patching it, and the two
+    readings that carry into a manuscript are that **correlation does not
+    separate the cells** (every refit is >= 0.98 against the full tree, so a
+    correlation threshold would accept everything) while **per-parameter
+    movement does**: on the v13 public tree ``2022-01-01 x omicron`` moves 175 of
+    384 parameters by more than 2x while sitting at ``pearson_r`` 0.993, and from
+    ``2022-07-01`` on no cell moves a single parameter that far.
     """
     input:
         neutral_model_drift_inputs
@@ -3399,24 +3446,31 @@ rule expected_counts_by_clade:
     On a single-era tree exactly one file arrives and this reduces to the v9
     pooled fit, which is why the test-data run still reproduces the v9 fitness
     md5s and so acts as a regression check on the split.
+
+    Both inputs carry ``{cut_dir}`` since #167, and both had to move together.
+    They are the two halves of one estimate: the curated tables are *which
+    neutral model* serves each clade, and ``annotated_counts.csv`` is *what it
+    is applied to*. Keying only the first would leave every cutoff's fitness
+    resting on the full tree's observed counts -- and would not even run, since
+    ``eras_present`` is cutoff-aware, so a cutoff with no Omicron clades supplies
+    no Omicron model while the full tree's count grid still carries Omicron
+    clades, and ``rates.add_expected_count_by_era`` raises.
     """
     input:
         unpack(curated_counts_by_era_inputs),
-        # Spelled out rather than ``rules.annotate_counts.output.counts_csv``:
-        # that reference now carries ``{cut_dir}`` as well as ``{arm_dir}``,
-        # and this rule's output has no cutoff to resolve it from. The fitness
-        # path sits below the ``curate_counts`` cut, so it reads the full
-        # tree's annotated counts on the full-tree path and the arm's on an
-        # arm's -- per-cutoff fitness is i3's work, not this chain's (#163).
-        counts=os.path.join(OUTDIR, "glm/{arm_dir}annotated_counts.csv"),
+        counts=rules.annotate_counts.output.counts_csv,
     output:
-        csv=os.path.join(OUTDIR, "fitness/{arm_dir}expected_counts_by_clade.csv")
+        csv=os.path.join(
+            OUTDIR, "fitness/{arm_dir}{cut_dir}expected_counts_by_clade.csv"
+        )
     params:
         lightswitch_boundaries=config.get("glm_lightswitch_boundaries", {
             "CT": 13467, "AT": 21562, "CG": 21562, "GC": 21562
         })
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}expected_counts_by_clade.log")
+        os.path.join(
+            OUTDIR, "log/{arm_dir}{cut_dir}expected_counts_by_clade.log"
+        )
     conda:
         "envs/default.yml"
     script:
@@ -3429,12 +3483,13 @@ rule ntmut_counts_by_clade:
         counts=rules.expected_counts_by_clade.output.csv
     output:
         csv=os.path.join(
-            OUTDIR, "fitness/ntmut_counts/{arm_dir}{clade}_ntmut_counts.csv"
+            OUTDIR,
+            "fitness/ntmut_counts/{arm_dir}{cut_dir}{clade}_ntmut_counts.csv",
         )
     params:
         clade="{clade}"
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}ntmut_counts_{clade}.log")
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}ntmut_counts_{clade}.log")
     conda:
         "envs/default.yml"
     script:
@@ -3447,7 +3502,8 @@ rule ntmut_fitness_by_clade:
         counts=rules.ntmut_counts_by_clade.output.csv
     output:
         csv=os.path.join(
-            OUTDIR, "fitness/ntmut_fitness/{arm_dir}{clade}_ntmut_fitness.csv"
+            OUTDIR,
+            "fitness/ntmut_fitness/{arm_dir}{cut_dir}{clade}_ntmut_fitness.csv",
         )
     params:
         N_f=config.get("fitness_N_f", 300),
@@ -3459,9 +3515,11 @@ rule ntmut_fitness_by_clade:
         mem_mb=1000,
         runtime=30
     benchmark:
-        os.path.join(OUTDIR, "benchmarks/{arm_dir}ntmut_fitness_{clade}.tsv")
+        os.path.join(
+            OUTDIR, "benchmarks/{arm_dir}{cut_dir}ntmut_fitness_{clade}.tsv"
+        )
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}ntmut_fitness_{clade}.log")
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}ntmut_fitness_{clade}.log")
     conda:
         "envs/default.yml"
     script:
@@ -3473,14 +3531,19 @@ rule aggregate_ntmut_fitness:
     input:
         fitness_files=lambda wc: per_clade_inputs(
             os.path.join(
-                OUTDIR, "fitness/ntmut_fitness/{arm_dir}{clade}_ntmut_fitness.csv"
+                OUTDIR,
+                "fitness/ntmut_fitness/{arm_dir}{cut_dir}{clade}_ntmut_fitness.csv",
             ),
             wc, extra_clades=["all"]
         )
     output:
-        csv=os.path.join(OUTDIR, "fitness/{arm_dir}ntmut_fitness_aggregated.csv")
+        csv=os.path.join(
+            OUTDIR, "fitness/{arm_dir}{cut_dir}ntmut_fitness_aggregated.csv"
+        )
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}aggregate_ntmut_fitness.log")
+        os.path.join(
+            OUTDIR, "log/{arm_dir}{cut_dir}aggregate_ntmut_fitness.log"
+        )
     conda:
         "envs/default.yml"
     script:
@@ -3496,7 +3559,9 @@ rule aamut_fitness_by_clade:
     input:
         ntmut_fitness=rules.ntmut_fitness_by_clade.output.csv
     output:
-        csv=os.path.join(OUTDIR, "aamut_fitness/{arm_dir}{clade}_aamut_fitness.csv")
+        csv=os.path.join(
+            OUTDIR, "aamut_fitness/{arm_dir}{cut_dir}{clade}_aamut_fitness.csv"
+        )
     params:
         orf1ab_to_nsps=config.get("orf1ab_to_nsps", {}),
         gene_overlaps=config.get("gene_overlaps", {"retain": [], "exclude": []}),
@@ -3508,9 +3573,11 @@ rule aamut_fitness_by_clade:
         mem_mb=1000,
         runtime=30
     benchmark:
-        os.path.join(OUTDIR, "benchmarks/{arm_dir}aamut_fitness_{clade}.tsv")
+        os.path.join(
+            OUTDIR, "benchmarks/{arm_dir}{cut_dir}aamut_fitness_{clade}.tsv"
+        )
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}aamut_fitness_{clade}.log")
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}aamut_fitness_{clade}.log")
     conda:
         "envs/default.yml"
     script:
@@ -3521,12 +3588,20 @@ rule aggregate_aamut_fitness:
     """Aggregate amino acid fitness across all clades."""
     input:
         fitness_files=lambda wc: per_clade_inputs(
-            os.path.join(OUTDIR, "aamut_fitness/{arm_dir}{clade}_aamut_fitness.csv"), wc
+            os.path.join(
+                OUTDIR,
+                "aamut_fitness/{arm_dir}{cut_dir}{clade}_aamut_fitness.csv",
+            ),
+            wc,
         )
     output:
-        csv=os.path.join(OUTDIR, "aamut_fitness/{arm_dir}all_aamut_fitness.csv")
+        csv=os.path.join(
+            OUTDIR, "aamut_fitness/{arm_dir}{cut_dir}all_aamut_fitness.csv"
+        )
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}aggregate_aamut_fitness.log")
+        os.path.join(
+            OUTDIR, "log/{arm_dir}{cut_dir}aggregate_aamut_fitness.log"
+        )
     conda:
         "envs/default.yml"
     script:

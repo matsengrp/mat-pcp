@@ -168,10 +168,17 @@ Supporting outputs: `mat/clades/upto_{cutoff}/{clade}_samples.txt` (the sample l
 | `glm/upto_{cutoff}/master_table.csv`, `master_table_{era}.csv` | their full-tree counterparts |
 | `upto_{cutoff}/rates_table.csv`, `rates_table_{era}.csv` | `rates_table.csv`, `rates_table_{era}.csv` |
 | `glm/upto_{cutoff}/era_fit_summary.csv` | `glm/era_fit_summary.csv` |
+| `fitness/upto_{cutoff}/expected_counts_by_clade.csv`, `ntmut_fitness_aggregated.csv` | their full-tree counterparts |
+| `fitness/{ntmut_counts,ntmut_fitness}/upto_{cutoff}/{clade}_*.csv` | their full-tree counterparts |
+| `aamut_fitness/upto_{cutoff}/{clade}_aamut_fitness.csv`, `all_aamut_fitness.csv` | their full-tree counterparts |
 
-The chain **stops at `get_rates_table`** (v13+; #165). The neutral model is now refitted per cutoff on that cutoff's own corpus, so `glm/upto_{cutoff}/curated_counts.csv` and the rates tables below it do exist. What still reads the full tree at every cutoff is the counts-based fitness — `expected_counts_by_clade` and everything below it — which is #162's remaining issue.
+**The chain is complete as of v13** (#163, #165, #167): counts, the neutral model and counts-based fitness are all computed on the cutoff's own corpus, so nothing below `upto_{cutoff}/` rests on a sequence collected after the cutoff. `expected_counts_by_clade` reads that cutoff's `glm/upto_{cutoff}/curated_counts_{era}.csv` **and** its `glm/upto_{cutoff}/annotated_counts.csv` — the two halves of one estimate, which is why they moved together: the first is which neutral model serves each clade, the second is what it is applied to.
 
-A cutoff refits **every era that has at least one clade at that cutoff**, however thin, and substitutes nothing: `glm/upto_{cutoff}/era_fit_summary.csv` records each era as `refit` or `absent`, and `glm/neutral_model_drift.csv` says how far each refit moved. Choosing a substitute model for a thinly-fitted cell is deliberately not done here — that decision reads the drift table and belongs to the fitness issue, where a model is actually consumed per clade.
+Two things are still shared with the full tree and are documented as such below: the per-gene nucleotide masks and censor tables, and the clade founders.
+
+A cutoff refits **every era that has at least one clade at that cutoff**, however thin, and substitutes nothing — including where the model is consumed (#167). `glm/upto_{cutoff}/era_fit_summary.csv` records each era as `refit` or `absent`, the `source` column is two-valued, and no config key selects a substitute. The reasoning: substituting the full tree's model for a thin cell would hand a 2021 cutoff a model fitted on sequences through 2026, which is the leak the per-cutoff work exists to close, at the cutoffs where a forecasting question is most interesting.
+
+**`glm/neutral_model_drift.csv` discloses the thinness rather than patching it, and a consumer should read it per cutoff.** Correlation does not separate the cells — every refit is ≥ 0.98 against the full tree's same-era rates, so a correlation threshold would accept all of them. Per-parameter movement does: on the public tree `2022-01-01 × omicron` moves 175 of 384 rates by more than 2× while sitting at `pearson_r` 0.993, `2021-01-01 × pooled` moves 100, and from `2022-07-01` onward no cell at any era moves a single rate that far. An analysis comparing cutoffs should expect part of any degradation at the earliest rungs to come from a less-resolved neutral model rather than from the quantity under study.
 
 **A thin era may be unfittable, and that stops the run.** `glm.predict` looks up trained weights per mutation type, so a partition that has not observed all twelve raises — being non-empty is not sufficient. `master_table.py` preflights this and names the table it could not fit.
 
@@ -228,6 +235,8 @@ A `frac_{unit}_{seed}_{fraction}bp` kind, which thinned an explicitly *named* un
 | `fitness/{arm}/expected_counts_by_clade.csv`, `ntmut_fitness_aggregated.csv` | their full-tree counterparts |
 | `fitness/{ntmut_counts,ntmut_fitness}/{arm}/{clade}_*.csv` | their full-tree counterparts |
 | `aamut_fitness/{arm}/{clade}_aamut_fitness.csv`, `all_aamut_fitness.csv` | their full-tree counterparts |
+
+**An arm and a cutoff never combine.** `{arm}/` and `upto_{cutoff}/` are separate optional segments of the same paths, and `path_clades` raises on a path carrying both: the two rosters are resolved by different checkpoints, so there is no defined roster for the combination.
 | `pcps/{gene}/{arm}/…` | the whole full-tree PCP family, as for `upto_{cutoff}/` above |
 
 **Only the unit is thinned; only the unit has arm-local per-clade files.** A non-unit clade was never subsampled, so its per-clade counts and PCPs are read **straight from the full tree's files** rather than recomputed or copied into the arm directory. An arm therefore re-*aggregates* every clade — `build_count_table` needs the whole grid — while re-*counting* only its unit, which is both the correctness guarantee (non-unit rows are bit-identical by construction) and most of the cost saving. A non-unit clade's sample list appearing under `mat/clades/{arm}/` means a fan-out thinned a clade the config never named.

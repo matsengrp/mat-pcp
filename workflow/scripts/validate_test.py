@@ -1402,7 +1402,11 @@ def validate_founder_codon_background(output_dir):
 
 
 def _actual_count_total(path):
-    """``sum(actual_count)`` over a curated-counts table.
+    """``sum(actual_count)`` over a curated-counts or expected-counts table.
+
+    Both carry the column, and for the same reason: each is a grid of candidate
+    mutations with the observed count attached, so summing it is the one
+    quantity that is monotone in the corpus (#167).
 
     Not the row count, which #165's test plan predicted would shrink at a
     truncating cutoff. Measured: it does not. ``curated_counts.csv`` is a
@@ -1765,6 +1769,7 @@ def validate_cutoff_pcps(output_dir):
     n_byte_equal = 0
     n_filter_confirmed = 0
     n_counts_checked = 0
+    n_counts_expected = 0
     n_counts_byte_equal = 0
     for cutoff in degenerate:
         subdir = f"upto_{cutoff}"
@@ -1785,7 +1790,7 @@ def validate_cutoff_pcps(output_dir):
         # founder table from that plus the reference clade -- so they stay
         # byte-identical however many samples a cutoff removes. Requiring them
         # to differ when the filter bites would fail a correct run.
-        for full_rel, cut_rel, sample_dependent in (
+        pairs = (
             (
                 "mutation_counts/aggregated.csv",
                 f"mutation_counts/{subdir}/aggregated.csv",
@@ -1809,7 +1814,32 @@ def validate_cutoff_pcps(output_dir):
             ("glm/curated_counts.csv", f"glm/{subdir}/curated_counts.csv", True),
             ("glm/master_table.csv", f"glm/{subdir}/master_table.csv", True),
             ("rates_table.csv", f"{subdir}/rates_table.csv", True),
-        ):
+            # Counts-based fitness (#167), the last chain to be keyed by
+            # cutoff. Three files rather than one because they are the three
+            # places the chain could silently stay on the full tree: the
+            # estimate itself, the nucleotide aggregate, and the amino-acid
+            # aggregate, which reaches the clade fan-out through a different
+            # helper branch. All sample-dependent -- a dropped sample moves the
+            # observed counts, hence the expectation's ``evol_time``
+            # normalization, hence every fitness value below it.
+            (
+                "fitness/expected_counts_by_clade.csv",
+                f"fitness/{subdir}/expected_counts_by_clade.csv",
+                True,
+            ),
+            (
+                "fitness/ntmut_fitness_aggregated.csv",
+                f"fitness/{subdir}/ntmut_fitness_aggregated.csv",
+                True,
+            ),
+            (
+                "aamut_fitness/all_aamut_fitness.csv",
+                f"aamut_fitness/{subdir}/all_aamut_fitness.csv",
+                True,
+            ),
+        )
+        n_counts_expected += len(pairs)
+        for full_rel, cut_rel, sample_dependent in pairs:
             full = os.path.join(output_dir, full_rel)
             cut = os.path.join(output_dir, cut_rel)
             if not (os.path.isfile(full) and os.path.isfile(cut)):
@@ -1876,20 +1906,26 @@ def validate_cutoff_pcps(output_dir):
                 else:
                     n_filter_confirmed += 1
 
-    # A degenerate cutoff whose counting outputs were all absent would make the
-    # block above compare nothing and report nothing, which is the vacuity the
-    # byte-equality check exists to rule out.
-    if degenerate and n_counts_checked == 0:
+    # The loop above ``continue``s on a missing file, so an output the run never
+    # built is indistinguishable from one that matched. Counting only the
+    # all-absent case (``n_counts_checked == 0``) could not fire while any one
+    # pair was present, which meant a forgotten ``cutoff_targets()`` entry would
+    # leave its rows unasserted and the run green -- precisely the failure mode
+    # #167 introduced three new pairs into. Require every pair instead.
+    if n_counts_checked != n_counts_expected:
+        missing = n_counts_expected - n_counts_checked
         diffs.append(
-            f"{len(degenerate)} degenerate cutoff arm(s) but none of the "
-            f"per-cutoff counting outputs (mutation_counts/, counts_all.csv, "
-            f"glm/) was present to compare, so the counting half of the cutoff "
-            f"machinery went unchecked"
+            f"{missing} of {n_counts_expected} per-cutoff counting/fitness "
+            f"output pair(s) over {len(degenerate)} degenerate cutoff arm(s) "
+            f"had no file to compare, so those rows went unchecked rather than "
+            f"passing -- a target missing from cutoff_targets() looks exactly "
+            f"like this"
         )
 
     # Truncating arms must actually shrink something, or the after-the-cutoff
     # check above ran over sets identical to the full tree's.
     n_curated_compared = 0
+    n_fitness_compared = 0
     for cutoff in truncating:
         arm = summary[summary["cutoff"].astype(str) == cutoff]
         lost_to_date = (
@@ -1925,6 +1961,42 @@ def validate_cutoff_pcps(output_dir):
                     f"the refit is reading the full tree's counts"
                 )
 
+        # The same statement one chain further down (#167). Two checks, because
+        # the fitness estimate has two inputs and either could still be pinned
+        # to the full tree: the file must *differ*, and its observed counts must
+        # *shrink*.
+        #
+        # Deliberately not "expected counts are strictly smaller". The
+        # expectation is ``T x rate`` with ``T = N_mut / (gen_comp @ rate)`` per
+        # clade, and a cutoff's refitted rates move up as well as down -- by as
+        # much as 2^3.96 at the earliest public-tree rungs -- so individual
+        # expectations can legitimately rise even as the corpus shrinks. Only
+        # ``actual_count``, which is the observed grid itself, is monotone.
+        full_exp = os.path.join(output_dir, "fitness/expected_counts_by_clade.csv")
+        cut_exp = os.path.join(
+            output_dir, f"fitness/{subdir}/expected_counts_by_clade.csv"
+        )
+        if os.path.isfile(full_exp) and os.path.isfile(cut_exp):
+            n_fitness_compared += 1
+            with open(full_exp, "rb") as a, open(cut_exp, "rb") as b:
+                if a.read() == b.read():
+                    diffs.append(
+                        f"{cutoff} truncates the corpus, yet "
+                        f"fitness/{subdir}/expected_counts_by_clade.csv "
+                        f"byte-equals the full tree's -- the fitness chain is "
+                        f"still reading the full tree"
+                    )
+            a_cut = _actual_count_total(cut_exp)
+            a_full = _actual_count_total(full_exp)
+            if a_cut >= a_full:
+                diffs.append(
+                    f"{cutoff} truncates the corpus, so "
+                    f"fitness/{subdir}/expected_counts_by_clade.csv must carry "
+                    f"fewer observed mutations than the full tree's "
+                    f"({a_cut} vs {a_full}) -- the expectation was refitted but "
+                    f"applied to the full tree's counts"
+                )
+
     if not truncating:
         note = (
             f"VACUOUS: all {len(degenerate)} cutoff arm(s) selected every sample, "
@@ -1952,6 +2024,7 @@ def validate_cutoff_pcps(output_dir):
                 else ""
             )
             + f"; {n_curated_compared} GLM training set(s) compared for size"
+            + f"; {n_fitness_compared} fitness estimate(s) compared"
         )
 
     # The neutral-model half of the same deliverable (#165), folded in here

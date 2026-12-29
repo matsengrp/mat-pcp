@@ -18,21 +18,20 @@ This file tracks changes to the mat-pcp pipeline outputs and schema that affect 
 
 ## Versions
 
-### v13 (in progress)
+### v13
 
-**The reason for the bump is that mutation counts are now recomputed per date
-cutoff ([#163](https://github.com/matsengrp/mat-pcp/issues/163)), the first of
-three issues under EPIC [#162](https://github.com/matsengrp/mat-pcp/issues/162).**
-Until v12 a date cutoff truncated only the PCP corpus: counts, the neutral model
-and counts-based fitness were computed once on the full tree and reused at every
-cutoff, so a model trained at *T* was scored against quantities derived from
-sequences collected after *T*.
-
-This section is **not complete**. Counts-based fitness (i3) is still computed
-once on the full tree. The git tag and the final schema sweep land when i3 does,
-following [#138](https://github.com/matsengrp/mat-pcp/issues/138); until then a
-v13 output tree carries per-cutoff counts and a per-cutoff neutral model, with
-full-tree fitness below them.
+**The reason for the bump is that a date cutoff is now a self-contained
+training world: mutation counts, the neutral model and counts-based fitness are
+all recomputed on that cutoff's own corpus.** This is EPIC
+[#162](https://github.com/matsengrp/mat-pcp/issues/162), landed as
+[#163](https://github.com/matsengrp/mat-pcp/issues/163),
+[#165](https://github.com/matsengrp/mat-pcp/issues/165),
+[#166](https://github.com/matsengrp/mat-pcp/issues/166) and
+[#167](https://github.com/matsengrp/mat-pcp/issues/167). Until v12 a date cutoff
+truncated only the PCP corpus: counts, the neutral model and counts-based
+fitness were computed once on the full tree and reused at every cutoff, so a
+model trained at *T* was scored against quantities derived from sequences
+collected after *T*.
 
 #### Mutation counts per date cutoff (#163)
 
@@ -132,6 +131,53 @@ tolerate negatives, and the `n_negative_rates`, `n_new_negative_rates` and
 constant. `pearson_r` and `spearman_r` are unaffected -- adding a constant
 changes neither -- but per-parameter fold changes between two tables carry a
 smoothing-dependent offset that is larger the thinner the fit.
+
+#### Counts-based fitness per date cutoff (#167)
+
+The last chain to be keyed by cutoff. `expected_counts_by_clade`,
+`ntmut_counts_by_clade`, `ntmut_fitness_by_clade`, `aamut_fitness_by_clade` and
+their two aggregates now carry the optional `upto_{cutoff}/` segment, so a
+cutoff's fitness estimates rest on that cutoff's observed counts and that
+cutoff's neutral model. New per-cutoff outputs are
+`fitness/upto_{cutoff}/expected_counts_by_clade.csv` and
+`ntmut_fitness_aggregated.csv`,
+`fitness/{ntmut_counts,ntmut_fitness}/upto_{cutoff}/{clade}_*.csv`, and
+`aamut_fitness/upto_{cutoff}/{clade}_aamut_fitness.csv` and
+`all_aamut_fitness.csv`.
+
+**Both of `expected_counts_by_clade`'s inputs moved, and they had to move
+together.** They are the two halves of one estimate: the per-era curated tables
+are *which neutral model* serves each clade, and `annotated_counts.csv` is *what
+it is applied to*. Keying only the first would have left every cutoff's fitness
+resting on the full tree's observed counts, and would not have run at all --
+`eras_present` is cutoff-aware, so a cutoff with no Omicron clades supplies no
+Omicron model while the full tree's grid still carries Omicron clades.
+
+**Nothing is substituted for a thinly-fitted (cutoff, era) cell.** Every cell is
+served by its own refit. [#166](https://github.com/matsengrp/mat-pcp/issues/166)
+removed the sign problem that made substitution look obligatory, and what
+remains is thinness rather than invalidity; substituting the full tree's model
+would hand a 2021 cutoff a model fitted on sequences through 2026, which is the
+leak this EPIC exists to close. `glm/neutral_model_drift.csv` discloses the
+thinness instead. Two readings of it matter to a consumer: **correlation does
+not separate the cells** -- every refit is >= 0.98 against the full tree, so a
+correlation threshold would accept everything -- while **per-parameter movement
+does**. On the public tree `2022-01-01 x omicron` moves 175 of 384 parameters by
+more than 2x at `pearson_r` 0.993, `2021-01-01 x pooled` moves 100, and from
+`2022-07-01` on no cell moves a single parameter that far. Part of any
+forecasting degradation measured at the earliest rungs is therefore a
+less-resolved neutral model rather than shifting fitness effects alone.
+
+**Subsampling arms are unchanged, byte-for-byte.** An arm's
+`expected_counts_by_clade` still reads the unprefixed `glm/curated_counts_{era}.csv`
+and the arm's own `glm/{arm}/annotated_counts.csv`; `cut_dir_of` returns `""` on
+every arm path. Verified by md5 over all 42 fitness outputs of the test tree
+before and after the change.
+
+**Known and not fixed**: [#161](https://github.com/matsengrp/mat-pcp/issues/161)
+(a tree-masked founder nucleotide zeroing a codon's counts while leaving its
+expectation) is now replicated at every cutoff, since each cutoff runs the same
+chain.
 
 ### v12
 
