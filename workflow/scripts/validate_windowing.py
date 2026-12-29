@@ -129,11 +129,28 @@ SYN_CENTER_ABS_TOL_MEAN = 0.3
 #
 #   v11 values, for comparison: n_traj_rows 1277219, n_windows 18,
 #   actual_sum 4112.0, expected_sum 5600.3459.
+#
+# **v13 re-baseline of expected_sum alone (#166).** The rate is now
+# ``exp(Xw) * n_sites/tot_mut`` rather than ``(exp(Xw) - 0.5) * n_sites/tot_mut``,
+# which raises every rate by a constant ``0.5 * n_sites/tot_mut``. The per-window
+# ``T`` divides out a *multiplicative* rate factor but not an additive one, so
+# this sum moves and the other three sentinels do not. Verified by rebuilding the
+# trajectory from a master table with the offset subtracted back off: that
+# reproduces 5929.9540 to four decimals, so #166 is the whole of the change.
+#
+# The 44% jump is an artefact of how thin this fixture is, not the size of the
+# effect. ``tot_mut`` here is small enough that the offset is 100% of a median
+# rate and 244 of 512 contexts had a non-positive rate before #166 -- the
+# degeneracy #166 exists to remove. On ``public_2026-08-06_v13`` the same offset
+# is 1.9% of a median rate, no full-tree context is non-positive, and total rate
+# mass moves 0.3%. Do not read this fixture's 44% as a production figure.
+#
+#   v12 value, for comparison: expected_sum 5929.9540.
 WINDOW_FITNESS_SENTINELS = {
     "n_traj_rows": 1347569,
     "n_windows": 19,
     "actual_sum": 4221.0,
-    "expected_sum": 5929.9540,
+    "expected_sum": 8513.2937,
 }
 FITNESS_FLOAT_REL_TOL = 0.01
 

@@ -62,8 +62,11 @@ def run(
     genome_len = len(ref_seq)
     log(f"Reference genome length: {genome_len}")
 
-    # mat-pcp's GLM per-context rates, used at native scale (the per-window
-    # evol_time factor T divides out any constant rate factor).
+    # mat-pcp's GLM per-context rates, used at native scale: the per-window
+    # evol_time factor T divides out any constant *multiplicative* rate factor.
+    # It does not divide out an additive one, so the rate's zero point is
+    # load-bearing here -- see WINDOW_FITNESS_SENTINELS in
+    # scripts/validate_windowing.py, which #166 re-baselined for that reason.
     #
     # This is the POOLED master table, deliberately, while the clade path moved to
     # per-era tables in v10 (#137, EPIC #138 decision 7). The divergence is

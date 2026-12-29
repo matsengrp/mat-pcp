@@ -3343,7 +3343,10 @@ rule window_expected_counts:
     (matching ``aamutfit.ratio_fitness``).
 
     Expected counts come ONLY from the GLM (no synonymous-average fallback). ``T``
-    divides out the rate's absolute scale, so the raw GLM rate is used directly.
+    divides out a *multiplicative* rate factor, so the raw GLM rate is used
+    directly -- but not an additive one, so a change to the rate's zero point
+    moves this rule's output. #166 was exactly that, and re-baselined
+    ``WINDOW_FITNESS_SENTINELS["expected_sum"]``; see the note there.
     Pure pandas/numpy (no bte) -- runs in the default env. Placed here (after the
     GLM stage) because it depends on ``rules.master_table``.
     """

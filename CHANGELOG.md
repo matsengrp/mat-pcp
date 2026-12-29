@@ -103,6 +103,19 @@ run carried 69 non-positive cells across 13 of its 31 master tables; the CI test
 config carried 35 of 384 on its full tree and 36 on its truncating cutoff. Both
 are now 0.
 
+**The sliding-window fitness trajectory moves too**, and by more than its rate
+tables do. `windows/fitness_trajectory.csv` normalizes by a per-window
+`T = observed synonymous / summed synonymous rate`, which divides out a
+multiplicative rate factor but not an additive one, so shifting the rate's zero
+point shifts every expected count that is not synonymous-calibrated.
+`WINDOW_FITNESS_SENTINELS["expected_sum"]` is re-baselined from 5929.9540 to
+8513.2937 for that reason; the other three sentinels are unchanged, which is
+the signature of a scale change rather than a structural one. That 44% is a
+property of the CI fixture, where `tot_mut` is small enough that the offset is
+100% of a median rate and 244 of 512 contexts were non-positive before this
+change. On `public_2026-08-06_v13` the offset is 1.9% of a median rate, no
+full-tree context is non-positive, and total rate mass moves 0.3%.
+
 **This is a deliberate divergence from SARS2-mut-fitness-v2**, which keeps the
 subtraction. mat-pcp's rate exceeds the reference's by
 `0.5 * n_training_rows / total_mutations`, constant within a table and differing
