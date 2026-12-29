@@ -19,12 +19,11 @@ overall correlation, that would distort a cutoff's fitness estimates. So the
 per-parameter columns (``max_abs_log2_fold_change``, ``n_params_over_2x``) are
 reported beside the correlations.
 
-**Non-positive rates.** ``log2(a/b)`` is undefined when either side is at or
-below zero, and the data contains such cells -- the public tree's full Omicron
-table carries two (``TG/GTA``). Rather than emit ``nan`` or ``inf``, those cells
-are excluded from the fold-change aggregates, counted in ``n_negative_rates``,
-and the surviving denominator is reported in ``n_fold_change_cells`` so an
-aggregate over 382 cells is not mistaken for one over 384.
+Every aggregate below is over the whole grid. ``log2(a/b)`` would be undefined
+on a non-positive rate, and ``Rates.populate_rates`` makes those impossible
+(#166); ``load`` re-asserts it here rather than trusting it, since this script
+reads tables from disk and a stale one predating #166 would otherwise produce
+``nan`` aggregates that look like a measurement.
 """
 
 import os
@@ -38,10 +37,6 @@ log_file = snakemake.log[0] if hasattr(snakemake, "log") and snakemake.log else 
 KEY = ["mut_type", "motif", "unpaired"]
 FULL_TREE = "full_tree"
 POOLED = "pooled"
-# Matches workflow/modules/rates.py. Not imported, because this script never
-# loads the GLM and the loader costs more than the constant is worth; the test
-# plan asserts the two agree.
-NEGATIVE_RATE_TOLERANCE = -1e-6
 
 
 def log(msg):
@@ -56,9 +51,8 @@ def spearman(a, b):
     """Rank correlation without scipy (not in the default env).
 
     Lifted from ``scripts/compare_rates_to_upstream_eras.py``. Its sibling
-    ``agreement()`` is deliberately *not* reused: that one joins on the
-    512-row master-table grid and its loader raises outright on a non-positive
-    rate, so it cannot read the tables compared here.
+    ``agreement()`` is deliberately *not* reused: that one joins on the 512-row
+    master-table grid, and this comparison is defined on the shipped 384.
     """
     return float(np.corrcoef(pd.Series(a).rank(), pd.Series(b).rank())[0, 1])
 
@@ -69,11 +63,22 @@ def load(path, label):
     missing = [c for c in KEY + ["rate"] if c not in table.columns]
     if missing:
         raise ValueError(f"{label} ({path}) is missing columns {missing}")
+    if table.empty:
+        # Two empty tables would pass the grid check in ``compare`` and leave
+        # every aggregate below undefined on an empty array.
+        raise ValueError(f"{label} ({path}) has no rows")
     if table.duplicated(subset=KEY).any():
         dupes = table[table.duplicated(subset=KEY, keep=False)]
         raise ValueError(
             f"{label} ({path}) has duplicate {KEY} rows, so a join on them "
             f"would not be 1:1:\n{dupes.to_string(index=False)}"
+        )
+    if not (table["rate"] > 0).all():
+        raise ValueError(
+            f"{label} ({path}) has non-positive rates; the log-ratio statistics "
+            f"below would be undefined. Since #166 no rate this pipeline "
+            f"computes can be non-positive, so this table predates it and must "
+            f"be rebuilt."
         )
     return table[KEY + ["rate"]]
 
@@ -91,31 +96,15 @@ def compare(cut_table, ref_table, label, ref_label):
             f"{unmatched.to_string(index=False)}"
         )
 
-    cut_negative = joined["rate_cut"] < NEGATIVE_RATE_TOLERANCE
-    ref_negative = joined["rate_ref"] < NEGATIVE_RATE_TOLERANCE
     stats = {
         "n_cells": len(joined),
-        "n_negative_rates": int(cut_negative.sum()),
-        # The quantity ``get_rates_table.py``'s gate raises on, recorded here
-        # unconditionally -- so a corpus running with the gate downgraded to a
-        # warning still reports it, and so the production run's criterion can be
-        # read off this table rather than off a log (#165).
-        "n_new_negative_rates": int((cut_negative & ~ref_negative).sum()),
         "pearson_r": round(
             float(np.corrcoef(joined["rate_cut"], joined["rate_ref"])[0, 1]), 6
         ),
         "spearman_r": round(spearman(joined["rate_cut"], joined["rate_ref"]), 6),
     }
 
-    usable = joined[(joined["rate_cut"] > 0) & (joined["rate_ref"] > 0)]
-    stats["n_fold_change_cells"] = len(usable)
-    if usable.empty:
-        stats.update(
-            max_abs_log2_fold_change="", fold_change_key="", n_params_over_2x=""
-        )
-        return stats
-
-    log2_fc = np.log2(usable["rate_cut"].values / usable["rate_ref"].values)
+    log2_fc = np.log2(joined["rate_cut"].values / joined["rate_ref"].values)
     worst = int(np.argmax(np.abs(log2_fc)))
     worst_abs = float(abs(log2_fc[worst]))
     stats["max_abs_log2_fold_change"] = round(worst_abs, 6)
@@ -125,7 +114,7 @@ def compare(cut_table, ref_table, label, ref_label):
     if worst_abs == 0.0:
         stats["fold_change_key"] = ""
     else:
-        worst_row = usable.iloc[worst]
+        worst_row = joined.iloc[worst]
         stats["fold_change_key"] = (
             f"{worst_row['mut_type']}/{worst_row['motif']}/{worst_row['unpaired']}"
         )
@@ -173,8 +162,7 @@ for row in manifest:
     log(
         f"  REFIT   {label}: pearson_r={record['pearson_r']} "
         f"max|log2 fc|={record['max_abs_log2_fold_change']} "
-        f"over_2x={record['n_params_over_2x']} "
-        f"negatives={record['n_negative_rates']}"
+        f"over_2x={record['n_params_over_2x']}"
     )
 
 columns = [
@@ -187,20 +175,11 @@ columns = [
     "max_abs_log2_fold_change",
     "fold_change_key",
     "n_params_over_2x",
-    "n_fold_change_cells",
-    "n_negative_rates",
-    "n_new_negative_rates",
 ]
 drift = pd.DataFrame(rows).reindex(columns=columns)
 # Nullable integers, so an ``absent`` row's blank count does not float the whole
 # column and ship ``384.0`` where the grid has 384 cells.
-for column_name in (
-    "n_cells",
-    "n_params_over_2x",
-    "n_fold_change_cells",
-    "n_negative_rates",
-    "n_new_negative_rates",
-):
+for column_name in ("n_cells", "n_params_over_2x"):
     drift[column_name] = drift[column_name].astype("Int64")
 drift.to_csv(output_csv, index=False)
 

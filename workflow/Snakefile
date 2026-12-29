@@ -3037,72 +3037,10 @@ rule master_table_era:
         "scripts/master_table.py"
 
 
-# Whether a refitted cutoff that introduces a negative rate the full tree does
-# not have should *fail* rather than record it (#165).
-#
-# **Default false, on measured evidence.** #165 specified this as a hard gate,
-# and the public tree's own run says it cannot be one: of 30 refitted (cutoff,
-# era) cells, four introduce new negatives -- 2021-01-01 pooled and pre-Omicron
-# (7 each), 2021-07-01 (5), and 2022-01-01 x Omicron (4). Those are the three
-# earliest rungs, which are exactly the cutoffs a forecasting experiment most
-# needs, so arming the gate would stop the run on the cells it exists to
-# measure. The number is reported per cell in ``glm/neutral_model_drift.csv``
-# (``n_new_negative_rates``), so nothing is hidden by not raising; what a
-# negative rate should mean for a *consumer* is a per-cell decision, and it
-# belongs where a model is actually consumed per clade (the fitness issue),
-# not in a run-wide abort here.
-#
-# Set it true on a corpus where a clean refit is expected and a new negative
-# should stop the run. The gate's logic is exercised at both outcomes by
-# ``tests/test_negative_rate_gate.py`` regardless of this flag.
-def _as_bool(value, where):
-    """A config flag that may arrive from YAML or from ``--config key=value``.
-
-    ``--config`` hands every value through as a string, and ``bool("false")`` is
-    ``True`` -- a silent inversion of exactly the flag a maintainer reached for
-    the command line to set.
-    """
-    if isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    if text in {"true", "yes", "1"}:
-        return True
-    if text in {"false", "no", "0"}:
-        return False
-    raise ValueError(f"config {where!r} must be a boolean; got {value!r}")
-
-
-STRICT_NEUTRAL_MODEL_RATES = _as_bool(
-    config.get("neutral_model_strict_negative_rates", False),
-    "neutral_model_strict_negative_rates",
-)
-
-
-def full_tree_rates_reference(wildcards):
-    """The full tree's rates table for this era, as the negative-rate baseline.
-
-    Empty on the full-tree path itself, which is what keeps this out of a cycle:
-    the full tree's ``rates_table.csv`` cannot be its own reference. Empty on an
-    arm too -- these rules carry no ``{arm_dir}``, so an arm reads the full
-    tree's table unchanged and has nothing to gate (#165).
-
-    Declared as an *input* rather than a param because the script reads the file,
-    so Snakemake has to build it first.
-    """
-    if not cut_dir_of(wildcards):
-        return []
-    era = getattr(wildcards, "era", None)
-    name = "rates_table.csv" if era is None else f"rates_table_{era}.csv"
-    return os.path.join(tree_outdir(wildcards.tree), name)
-
-
 rule get_rates_table_era:
     """Extract one era's rates table for sites after boundary (#137)."""
     input:
-        master_table=rules.master_table_era.output.master_table,
-        reference=full_tree_rates_reference
-    params:
-        strict_negative_rates=STRICT_NEUTRAL_MODEL_RATES
+        master_table=rules.master_table_era.output.master_table
     output:
         rates_table=os.path.join(OUTDIR, "{cut_dir}rates_table_{era}.csv")
     resources:
@@ -3159,10 +3097,7 @@ rule era_fit_summary:
 rule get_rates_table:
     """Extract final rates table for sites after boundary."""
     input:
-        master_table=rules.master_table.output.master_table,
-        reference=full_tree_rates_reference
-    params:
-        strict_negative_rates=STRICT_NEUTRAL_MODEL_RATES
+        master_table=rules.master_table.output.master_table
     output:
         rates_table=os.path.join(OUTDIR, "{cut_dir}rates_table.csv")
     resources:

@@ -252,7 +252,16 @@ class GeneralLinearModel:
                 mut_type, 1.0
             )
 
-        df["expected_count"] = np.exp(expected_counts) - LOG_COUNT_OFFSET
+        # ``predicted_count_raw`` is the fitted value of
+        # ``E[count] + LOG_COUNT_OFFSET``, kept rather than recovered: it is what
+        # ``Rates.populate_rates`` takes the rate from, and it is strictly
+        # positive, whereas ``expected_count`` goes negative wherever the model
+        # predicts a raw count below the offset (#166). Recovering it as
+        # ``expected_count + LOG_COUNT_OFFSET`` would be a cancellation
+        # round-trip: for a prediction below the offset it carries large relative
+        # error, and below ``2**-53 * LOG_COUNT_OFFSET`` it is exactly 0.0.
+        df["predicted_count_raw"] = np.exp(expected_counts)
+        df["expected_count"] = df["predicted_count_raw"] - LOG_COUNT_OFFSET
         df["tau_squared"] = remaining_variance
 
     @staticmethod

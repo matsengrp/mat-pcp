@@ -1438,8 +1438,7 @@ def validate_neutral_model_drift(output_dir, degenerate, truncating):
     diffs = []
     required = {
         "cutoff", "era", "source", "pearson_r", "spearman_r",
-        "max_abs_log2_fold_change", "n_params_over_2x", "n_negative_rates",
-        "n_new_negative_rates",
+        "max_abs_log2_fold_change", "n_params_over_2x",
     }
     missing = required - set(drift.columns)
     if missing:

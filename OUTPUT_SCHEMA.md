@@ -447,6 +447,15 @@ Estimated neutral mutation rates by sequence context and RNA structure, derived 
 
 **Notes:**
 - These rates are used to compute expected mutation counts for fitness estimation.
+- **Strictly positive, and offset from SARS2-mut-fitness-v2 by a constant**
+  ([#166](https://github.com/matsengrp/mat-pcp/issues/166)). The GLM fits
+  `log(count + 0.5)`; mat-pcp keeps the fitted `E[count] + 0.5` as the rate
+  where the reference subtracts the 0.5 back off and so emits a negative rate
+  wherever it predicts a raw count below it. Both are rescaled by
+  `n_training_rows / total_mutations`, so the difference is
+  `0.5 * n_training_rows / total_mutations`, constant within a table and
+  differing between tables. Rank order and Pearson correlation are unaffected;
+  per-parameter fold changes between two tables are not.
 - The `unpaired` column reflects RNA secondary structure from Lan et al. 2022.
 - **384 rows, not 512.** `get_rates_table.py` drops the `nt_site_before_boundary
   == True` half of the grid, so consumers re-derive the boundary side per gene.
@@ -472,8 +481,8 @@ here for the first time in v10 — it shipped from v1 with no schema entry.
 | `unpaired` | int | 1 if the site is in an unpaired (single-stranded) RNA region. |
 | `nt_site_boundary` | int | The configured light-switch boundary for this `mut_type`; 0 for the eight types that have none. |
 | `nt_site_before_boundary` | boolean | Which side of the boundary this row serves. The boundary site itself belongs to the **before** bucket (`site <= boundary`, `modules/lightswitch.py`). |
-| `rate` | float | Estimated neutral mutation rate for this condition. |
-| `expected_count` | float | Predicted count for the training population. |
+| `rate` | float | Estimated neutral mutation rate for this condition. Strictly positive; carries the same constant offset as `rates_table.csv` (see its notes). |
+| `expected_count` | float | Predicted count for the training population. Strictly positive since [#166](https://github.com/matsengrp/mat-pcp/issues/166). |
 | `residual` | float | Empirical-Bayes-shrunk residual variance for this condition. |
 
 **Row arithmetic:** 4 boundary types (`AT`, `CG`, `GC`, `CT`) × 16 motifs × 2
@@ -871,5 +880,5 @@ One row per `(window_start, ID)`, where `ID` is the amino-acid mutation identity
 | `mut_aa` | string | Mutant amino acid (`*` = stop). |
 | `synonymous` | bool | `wt_aa == mut_aa`. |
 | `actual_count` | float | Observed count summed over the window's subtrees. |
-| `expected_count` | float | GLM-predicted count, `rate × subtree_mut_count` summed over subtrees (can be slightly negative for sparse contexts). |
-| `delta_fitness_ratio` | float | `log((actual_count + p) / (expected_count + p))`, natural log, pseudocount `p = fitness_pseudocount`. Synonymous mutations center near 0. `NaN` in the rare case `expected_count + p ≤ 0` (a very negative sparse-context rate), matching the clade-path `aamut_fitness` `delta_fitness_ratio`. |
+| `expected_count` | float | GLM-predicted count, `rate × subtree_mut_count` summed over subtrees. Strictly positive since [#166](https://github.com/matsengrp/mat-pcp/issues/166). |
+| `delta_fitness_ratio` | float | `log((actual_count + p) / (expected_count + p))`, natural log, pseudocount `p = fitness_pseudocount`. Synonymous mutations center near 0. |

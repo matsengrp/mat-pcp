@@ -75,7 +75,7 @@ substituted.** `glm/upto_{cutoff}/era_fit_summary.csv` gains a `source` column
 (`refit` or `absent`), and the new `glm/neutral_model_drift.csv` reports, per
 (cutoff, era), the correlation against the full tree's same-era rates, the worst
 per-parameter log2 fold change and the cell attaining it, how many of the 384
-rates move by more than 2x, and how many rates are negative.
+rates move by more than 2x.
 
 **A thin era can be unfittable.** `glm.predict` looks up trained weights per
 mutation type, so a partition that has not observed all twelve raises -- being
@@ -84,19 +84,54 @@ change every fit was on a full tree, where all twelve always appear, so the case
 could not be reached. `master_table.py` now preflights it and names the table it
 could not fit.
 
-**New config key**: `neutral_model_strict_negative_rates` (default `false`).
-When true, a refitted cutoff that introduces a negative rate at a cell the full
-tree's same-era table does not have fails the run. The comparison is relative
-rather than absolute because the public tree's full Omicron table already
-carries two negative cells (`TG/GTA` at `unpaired` 0 and 1), so an absolute
-check would fail every cutoff of that tree.
+#### Neutral rates are strictly positive (#166)
 
-It defaults to recording rather than failing because the public tree's run says
-a hard gate is not survivable: of 30 refitted (cutoff, era) cells, four
-introduce new negatives -- `2021-01-01` pooled and pre-Omicron (7 each),
-`2021-07-01` (5), and `2022-01-01` x Omicron (4) -- and those are the three
-earliest rungs, the cutoffs a forecasting experiment most needs. The count is
-reported per cell in `glm/neutral_model_drift.csv`.
+**`rate` changes definition, and with it every counts-based fitness value.**
+The GLM fits `log(count + 0.5)` and the pipeline inverted that transform
+pointwise as `exp(Xw) - 0.5`, which is negative at every condition whose
+predicted raw count falls below the offset. A rate here is linear, so a
+negative one is meaningless: it propagates into a negative expected count, and
+the DASM whichmut loss takes its log and gets `NaN`, which makes the trainer
+discard the whole training window. Measured over 1,594,774 spike PCPs, 0.0892%
+contain a substitution in such a context -- 36.7% of batches at size 512,
+against the trainer's 1% skip ceiling.
+
+`rate` is now the fitted `exp(Xw)` itself, rescaled as before. It is strictly
+positive by construction, with no free parameter, and
+`Rates.populate_rates` asserts it, covering `master_table*.csv`,
+`rates_table*.csv` and the sliding-window path at once. The public tree's v13
+run carried 69 non-positive cells across 13 of its 31 master tables; the CI test
+config carried 35 of 384 on its full tree and 36 on its truncating cutoff. Both
+are now 0.
+
+**This is a deliberate divergence from SARS2-mut-fitness-v2**, which keeps the
+subtraction. mat-pcp's rate exceeds the reference's by
+`0.5 * n_training_rows / total_mutations`, constant within a table and differing
+between tables; `tests/test_glm_reference_equivalence.py` subtracts the offset
+explicitly and still pins the rest exactly, and `Rates.rate_offset` exposes it.
+
+**Counts-based fitness moves and is not byte-identical to v12's.** The
+evolutionary-opportunity normalizer `T = N_mut / (gen_comp @ rate)` makes
+expected counts invariant to *scaling* `rate` but not to shifting it, so
+`expected_count = T * rate` changes by
+`[a/(a - 0.5)] * [(D - G/2)/D]` -- a factor that is near 1 wherever the fit saw
+real counts and large only where it predicted under a count or two. The total
+expected count is conserved exactly (`sum(g * e) = N_mut` before and after), so
+this is a redistribution toward rare contexts, which get larger expected counts
+and hence lower `delta_fitness_ratio`. Measured by rerunning
+`expected_counts_by_clade.py` on the public v12 tree's own inputs, over all
+5,023,704 rows: median absolute change in `delta_fitness_ratio` 0.0037, p99
+0.1399, maximum 0.5536, and the total expected count moves 0.096%. The 16,471
+negative expected counts (0.33% of rows) are gone.
+`aamutfit.ratio_fitness` keeps its pseudocount unchanged.
+
+**Removed**: the `neutral_model_strict_negative_rates` config key and the
+relative negative-rate gate in `get_rates_table.py`, both added by #165 to
+tolerate negatives, and the `n_negative_rates`, `n_new_negative_rates` and
+`n_fold_change_cells` columns of `glm/neutral_model_drift.csv`, which are now
+constant. `pearson_r` and `spearman_r` are unaffected -- adding a constant
+changes neither -- but per-parameter fold changes between two tables carry a
+smoothing-dependent offset that is larger the thinner the fit.
 
 ### v12
 

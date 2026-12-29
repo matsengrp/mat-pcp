@@ -29,12 +29,22 @@ tree size. Comparing the two implementations on *the same* curated counts remove
 that variable and makes the comparison exact rather than approximate. Regenerate
 the fixtures with ``tests/generate_glm_reference_fixtures.py``.
 
-Expect a ``WARNING: N conditions have negative rates`` block on stdout even when
-this test passes. The fixture is a subsample, so the thinnest strata (45
-synonymous rows against 8-9 GLM parameters) extrapolate to negative rates for
-some conditions, and the frozen reference table contains them too. That is fine
-here: these checks pin *agreement with the reference*, not the plausibility of
-the fit, and the reference produces the same values.
+**The one deliberate deviation: the offset.** Since #166 mat-pcp's ``rate`` is
+the GLM's fitted ``E[count] + LOG_COUNT_OFFSET``, rescaled, where the reference
+subtracts the offset back off and so emits a negative rate wherever it predicts
+a raw count below it. The fixture is a subsample, so its thinnest strata (45
+synonymous rows against 8-9 GLM parameters) do exactly that, and the frozen
+golden table carries those negatives. The comparison therefore subtracts
+``Rates.rate_offset`` from the actual rates before matching, and asserts that
+offset separately against its definition.
+
+The golden table is **not** shifted to meet mat-pcp instead. The fixture's
+``actual_count`` sums to 2 over 3,161 synonymous rows, so the offset is
+``0.5 * 3161/2 = 790.25`` against golden rates spanning -19.07 to 80.69 with 448
+of 512 below 1e-8 in magnitude; adding it to both sides would turn ``RATE_RTOL``
+into an absolute band of ~8e-4, four orders of magnitude looser than the
+cross-platform noise ``RATE_ATOL`` exists to absorb, and the pin would silently
+lose all resolution on those 448 rows.
 
 Usage:
     python tests/test_glm_reference_equivalence.py
@@ -175,10 +185,14 @@ def check_training_set_is_synonymous_only(load_module):
 
 
 def _fit_rates(rates_module, train):
-    """Fit the rate grid on a given training frame."""
+    """Fit the rate grid on a given training frame.
+
+    Returns the grid and ``rate_offset``, the constant by which mat-pcp's
+    ``rate`` exceeds the reference's (#166).
+    """
     rate = rates_module.Rates(REFERENCE_BOUNDARIES)
     rate.populate_rates(train)
-    return _normalize(rate.rates)
+    return _normalize(rate.rates), rate.rate_offset
 
 
 def check_rates_match_reference(load_module, rates_module):
@@ -195,7 +209,30 @@ def check_rates_match_reference(load_module, rates_module):
             f"{REFERENCE_BOUNDARIES}"
         )
 
-    actual = _fit_rates(rates_module, load_module.load_curated_muts(str(FIXTURE)))
+    train = load_module.load_curated_muts(str(FIXTURE))
+    actual, rate_offset = _fit_rates(rates_module, train)
+
+    # The offset is asserted against its definition, not against a frozen
+    # number: it moves with the training set by construction. If this is wrong
+    # the comparison below is comparing the wrong quantity, so it is checked
+    # first and the failure says so.
+    expected_offset = (
+        rates_module.glm.LOG_COUNT_OFFSET
+        * len(train)
+        / train["actual_count"].sum()
+    )
+    if not np.isclose(rate_offset, expected_offset, rtol=1e-12, atol=0):
+        failures.append(
+            f"Rates.rate_offset is {rate_offset!r}, expected "
+            f"{expected_offset!r} = LOG_COUNT_OFFSET * n_rows / total_mutations. "
+            f"The reference comparison below subtracts this, so a wrong value "
+            f"would make it compare the wrong quantity (#166)."
+        )
+        return failures
+
+    # mat-pcp keeps the GLM's half-count in the rate; the reference subtracts it
+    # back off. Undo exactly that, and nothing else, before matching (#166).
+    actual = actual.assign(rate=actual["rate"] - rate_offset)
 
     if len(actual) != len(golden):
         failures.append(
@@ -281,19 +318,23 @@ def check_guard_is_sensitive(load_module, rates_module):
     and require that most conditions actually differ.
 
     Note this asserts *divergence*, not that the pooled fit looks broken. On
-    this fixture the pooled rates are not uniformly lower or higher -- 234 of 512
-    conditions move down and 277 up, and the median pooled/correct ratio is
-    negative -- because the ``n_rows / total_mutations`` rescaling changes along
-    with the training set. Nor is the pooled fit conspicuously worse: it has more
-    negative conditions than the correct fit (329 vs 282) but the same number
-    beyond -1e-6 (34), and a similar minimum (-20.1 vs -19.1). A dropped filter
-    would look like a plausible rate table that happens to be wrong, which is
-    why a pinned comparison is needed rather than a sanity check on the rates.
-    Direction is not the signal; disagreement is.
+    this fixture the pooled rates are not uniformly lower or higher, because the
+    ``n_rows / total_mutations`` rescaling changes along with the training set.
+    Nor is the pooled fit conspicuously worse -- before #166, when a rate could
+    go negative, it had 329 such conditions against the correct fit's 282, the
+    same number beyond -1e-6 (34), and a similar minimum (-20.1 vs -19.1). A
+    dropped filter would look like a plausible rate table that happens to be
+    wrong, which is why a pinned comparison is needed rather than a sanity check
+    on the rates. Direction is not the signal; disagreement is.
+
+    The two fits carry different offsets (the scale differs with the training
+    set), so neither is corrected here: an offset difference is itself
+    divergence, and this check only asks whether the fixture can tell the two
+    training sets apart.
     """
     failures = []
-    syn = _fit_rates(rates_module, load_module.load_curated_muts(str(FIXTURE)))
-    pooled = _fit_rates(rates_module, pd.read_csv(str(FIXTURE)))
+    syn, _ = _fit_rates(rates_module, load_module.load_curated_muts(str(FIXTURE)))
+    pooled, _ = _fit_rates(rates_module, pd.read_csv(str(FIXTURE)))
 
     merged = syn[GRID_COLS + ["rate"]].merge(
         pooled[GRID_COLS + ["rate"]], on=GRID_COLS, suffixes=("_syn", "_pooled")

@@ -164,17 +164,6 @@ pcp_date_cutoffs:
   - "2021-06-01"
   - "2022-06-01"
 
-# Stated rather than inherited, because this tree is the clearest case for the
-# default (#165). `max_clades: 3` leaves a corpus so thin that the GLM already
-# predicts 35 negative rates of 384 on the *full* tree, and the 2021-06-01
-# refit adds a 36th (`CT/GCT/unpaired=1`, which swings from +0.75 to -0.26).
-# That is a real sparse-data signal, correctly detected -- and a reason to
-# record it rather than to stop, since this corpus is far below the density any
-# real cutoff has (the smallest production cutoff carries 382,250 samples).
-# The count lands in `glm/neutral_model_drift.csv`; the gate's own logic is
-# driven at both outcomes by `tests/test_negative_rate_gate.py`.
-neutral_model_strict_negative_rates: false
-
 # Clade-subsampling arms (#151). Two arms, neither vacuous.
 clade_subsamples:
   # The three CI clades are 19A (2 samples), 19B (5) and 20A (46), so both cap
