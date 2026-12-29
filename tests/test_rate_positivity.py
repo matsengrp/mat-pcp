@@ -14,8 +14,10 @@ positivity holds by construction, and asserts it.
 assertion, so a passing pipeline run cannot show that it would fire -- the
 assertion would be unfalsifiable on its own. One check therefore injects a
 negative through the GLM. Its converse is the committed fixture: a real corpus
-thin enough that the *old* code produced 282 non-positive rates of 512 on it,
-so it is a positive control that would have failed before this change.
+thin enough that the *old* code produced non-positive rates on most of its 512
+conditions (282 here; the exact count moves with the BLAS, since those cells sit
+on the far side of zero), so it is a positive control that would have failed
+before this change.
 
 Run as a standalone script (``pixi run python tests/test_rate_positivity.py``);
 this repo does not depend on pytest, and CI runs every ``tests/test_*.py`` this
@@ -87,12 +89,12 @@ def fit_with_one_injected_negative():
 
 
 def check_fixture_fit_is_strictly_positive():
-    """The real corpus that used to produce 282 non-positive rates of 512."""
+    """The real corpus that used to produce non-positive rates on most cells."""
     rate = fitted()
     assert len(rate.rates) == 512
     assert (rate.rates["rate"] > 0).all(), (
-        "the fixture is deliberately thin; before #166 it produced 282 "
-        "non-positive rates here"
+        "the fixture is deliberately thin; before #166 it produced several "
+        "hundred non-positive rates here"
     )
 
 
@@ -151,9 +153,21 @@ def check_offset_is_the_only_difference_from_the_reference_quantity():
         rtol=1e-12,
         atol=0,
     )
-    assert (reference_rate < 0).sum() == 282, (
-        "this fixture must still carry the 282 rates the reference computes as "
-        "negative, or it no longer demonstrates what the offset fixes"
+    # Bounded, not pinned, and the two are different in kind. ``carries_signal``
+    # counts cells above 1e-8, far from any boundary, so it is reproducible to
+    # the integer across platforms. This one counts cells on the *far side of
+    # zero*, which is precisely where a different BLAS moves a fitted value by
+    # one ulp and carries it across -- it reads 282 locally and differently on
+    # the CI runner. What the check is for is that the fixture still exhibits
+    # the problem at all; a reverted offset or a well-powered fixture would put
+    # this near zero.
+    n_negative = int((reference_rate < 0).sum())
+    print(f"    reference quantity negative in {n_negative} of 512 conditions")
+    assert n_negative > 150, (
+        f"only {n_negative} of 512 rates come out negative under the "
+        f"reference's exp(Xw) - 0.5; this fixture is chosen to be thin enough "
+        f"that most do (282 locally), so it no longer demonstrates what the "
+        f"offset fixes"
     )
 
 
@@ -163,7 +177,7 @@ def check_recovering_the_raw_count_by_addition_would_lose_precision():
     ``expected_count + LOG_COUNT_OFFSET`` looks equivalent and is not: it is a
     cancellation round-trip through a subtraction that has already discarded
     most of the mantissa wherever the prediction sits near the offset. On this
-    fixture that is 443 of 512 conditions, the worst off by 23%, and at the
+    fixture that is 443 of 512 conditions here, the worst off by 23%, and at the
     extreme ``(x - 0.5) + 0.5`` is exactly ``0.0`` -- which would fail the
     strict positivity assertion this module exists to check.
     """
@@ -175,7 +189,17 @@ def check_recovering_the_raw_count_by_addition_would_lose_precision():
         np.abs(accurate), np.finfo(float).tiny
     )
 
-    assert (relative_error > 1e-6).sum() == 443
+    # Bounded for the same reason: a cell crosses 1e-6 relative error when the
+    # prediction sits near the offset, so the exact count is platform-dependent
+    # (443 locally). The magnitude is not -- the worst case is off by more than
+    # 20% anywhere this fixture is fitted.
+    n_lossy = int((relative_error > 1e-6).sum())
+    print(f"    addition round-trip lossy in {n_lossy} of 512 conditions")
+    assert n_lossy > 250, (
+        f"only {n_lossy} of 512 conditions lose precision through the "
+        f"addition round-trip (443 locally); below that the fixture no longer "
+        f"shows why glm.predict keeps exp(Xw)"
+    )
     assert relative_error.max() > 0.2
 
     # The exact-zero case, at the precision where it actually bites.
