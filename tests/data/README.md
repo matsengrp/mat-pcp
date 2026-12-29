@@ -23,11 +23,12 @@ changes all 64. A fourth check
 asserts the shipped configs still carry the reference light-switch boundaries,
 which the pipeline passes explicitly rather than taking from the module default.
 
-Both the fixture fit and the frozen reference table contain negative rates, and
-running the test prints a `WARNING: N conditions have negative rates` block even
-on success. That is expected: the subsample's thinnest strata (45 synonymous rows
-against 8-9 GLM parameters) extrapolate below zero. These fixtures pin
-*agreement with the reference*, not the plausibility of the fit.
+The frozen reference table contains negative rates: the subsample's thinnest
+strata (45 synonymous rows against 8-9 GLM parameters) extrapolate below zero
+under the reference's `exp(Xw) - 0.5` inverse. Since #166 the pipeline's own
+rate is `exp(Xw)`, strictly positive, and `Rates.rate_offset` is exactly the
+constant the test subtracts to recover the reference quantity. These fixtures
+pin *agreement with the reference*, not the plausibility of the fit.
 
 ## Why a frozen fixture rather than pipeline output
 

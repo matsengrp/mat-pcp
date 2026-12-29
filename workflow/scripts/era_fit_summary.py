@@ -28,7 +28,7 @@ cutoff would partition into eras whose tables the DAG correctly never built, and
 the cross-check above would raise on a correct run.
 
 The ``source`` column is ``refit`` or ``absent``, and is exactly the ``fitted``
-boolean restated. #165 expected i3 to add a third value here for a substituted
+boolean restated. An earlier plan expected a third value here for a substituted
 cell; it does not, because what i3 settled is not a substitution. At a cutoff
 before ``neutral_model_era_split_from`` the per-era tables are still fitted and
 still shipped -- ``neutral_model_drift.csv`` needs them -- so ``source`` would
@@ -51,8 +51,8 @@ clades = list(snakemake.params.clades)
 # ``""`` on the full-tree path, ``upto_<date>/`` at a cutoff (#165). The two
 # path columns below name files relative to the tree's output root, so they must
 # carry it or every cutoff's summary would point at the full tree's tables.
-cut_dir = getattr(snakemake.params, "cut_dir", "") or ""
-serves_pooled = bool(getattr(snakemake.params, "serves_pooled", False))
+cut_dir = snakemake.params.cut_dir or ""
+serves_pooled = bool(snakemake.params.serves_pooled)
 log_file = snakemake.log[0] if hasattr(snakemake, "log") and snakemake.log else None
 
 

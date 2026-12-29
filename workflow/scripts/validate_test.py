@@ -1227,10 +1227,14 @@ def validate_serving_model(output_dir):
         f"{len(summaries)} era summary/summaries, serving_model values "
         f"{sorted(seen) if seen else 'none'}"
     )
-    if seen and seen != {"own_era", "pooled"}:
-        note += (
-            " -- VACUOUS: only one value appears, so this run does not "
-            "distinguish the pooled path from the per-era one"
+    if len(summaries) > 1 and seen and seen != {"own_era", "pooled"}:
+        diffs.append(
+            f"glm/era_fit_summary.csv carries serving_model values "
+            f"{sorted(seen)} across {len(summaries)} summaries; both own_era "
+            f"and pooled must appear or this run does not distinguish the "
+            f"pooled path from the per-era one -- a config that stopped "
+            f"setting neutral_model_era_split_from, or a serves_pooled that "
+            f"stopped returning True, looks exactly like this"
         )
     return diffs, note
 
@@ -1542,7 +1546,16 @@ def validate_neutral_model_drift(output_dir, degenerate, truncating):
     """
     path = os.path.join(output_dir, "glm/neutral_model_drift.csv")
     if not os.path.isfile(path):
-        return [], "SKIP: no glm/neutral_model_drift.csv (no cutoffs configured)"
+        # Not a skip: this is only reached from validate_cutoff_pcps, which has
+        # already returned early when no cutoff summary exists. So cutoffs ARE
+        # configured, and the file's absence means the #165 measurement was
+        # never built -- a target dropped from cutoff_targets() -- rather than
+        # that there was nothing to measure.
+        return [
+            "glm/neutral_model_drift.csv is missing although cutoffs are "
+            "configured (this run produced a cutoff summary), so the #165 "
+            "neutral-model comparison went unchecked rather than passing"
+        ], "MISSING: glm/neutral_model_drift.csv"
 
     import pandas as pd
 
@@ -1559,9 +1572,9 @@ def validate_neutral_model_drift(output_dir, degenerate, truncating):
     if not (drift["source"].isin({"refit", "absent"})).all():
         bad = sorted(set(drift["source"]) - {"refit", "absent"})
         diffs.append(
-            f"glm/neutral_model_drift.csv has source values {bad}; i2 refits "
-            f"every era present and substitutes nothing, so the only values are "
-            f"refit and absent"
+            f"glm/neutral_model_drift.csv has source values {bad}; a cutoff "
+            f"refits every era present and substitutes nothing, so the only "
+            f"values are refit and absent"
         )
 
     refit = drift[drift["source"] == "refit"]
@@ -2133,6 +2146,20 @@ def validate_cutoff_pcps(output_dir):
             )
             + f"; {n_curated_compared} GLM training set(s) compared for size"
             + f"; {n_fitness_compared} fitness estimate(s) compared"
+        )
+
+    # The truncating arm needs the same completeness guard as the degenerate one
+    # above, and needs it more: on the shipped test config the only truncating
+    # cutoff is also the only POOLED one, so without this the pooled serving
+    # path has no output-level assertion at all.
+    if truncating and (
+        n_curated_compared != len(truncating) or n_fitness_compared != len(truncating)
+    ):
+        diffs.append(
+            f"over {len(truncating)} truncating cutoff(s), {n_curated_compared} "
+            f"GLM training set(s) and {n_fitness_compared} fitness estimate(s) "
+            f"had a file to compare; both must equal {len(truncating)} or those "
+            f"rows went unchecked rather than passing"
         )
 
     # The neutral-model half of the same deliverable (#165), folded in here

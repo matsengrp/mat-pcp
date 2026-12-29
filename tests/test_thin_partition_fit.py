@@ -25,12 +25,17 @@ test config cannot reach an Omicron clade: ``max_clades: 3`` is a prefix
 truncation of a sorted roster, not a selection, so reaching ``21K`` (the 18th
 adequate non-excluded clade) would pull in fifteen others and destroy the
 sub-minute CI run.
+
+Run as a standalone script (``pixi run python tests/test_thin_partition_fit.py``);
+this repo does not depend on pytest, and CI runs every ``tests/test_*.py`` this
+way.
 """
 
+import runpy
 import sys
+import tempfile
+import traceback
 from pathlib import Path
-
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = REPO_ROOT / "tests" / "data" / "glm_curated_counts_fixture.csv"
@@ -44,8 +49,8 @@ GRID_ROWS = 512
 SHIPPED_ROWS = 384
 
 
-@pytest.fixture(scope="module")
-def modules():
+def load_modules():
+    """Import workflow/modules/{load,rates}.py the way pipeline scripts do."""
     sys.path.insert(0, str(REPO_ROOT / "workflow" / "modules"))
     try:
         import load as load_module
@@ -55,67 +60,169 @@ def modules():
     return rates_module, load_module
 
 
-@pytest.fixture(scope="module")
-def training(modules):
-    _, load_module = modules
-    return load_module.load_curated_muts(str(FIXTURE))
+RATES_MODULE, LOAD_MODULE = load_modules()
+TRAINING = LOAD_MODULE.load_curated_muts(str(FIXTURE))
 
 
-def fit(rates_module, frame):
-    rate = rates_module.Rates(BOUNDARIES)
+def fit(frame):
+    rate = RATES_MODULE.Rates(BOUNDARIES)
     rate.populate_rates(frame)
     return rate
 
 
-def test_full_partition_fits(modules, training):
+def assert_raises(substring, call):
+    """``pytest.raises(ValueError, match=...)`` without the dependency."""
+    try:
+        call()
+    except ValueError as exc:
+        assert substring in str(exc), (
+            f"raised ValueError({exc!r}), which does not contain {substring!r}"
+        )
+        return str(exc)
+    raise AssertionError(f"expected a ValueError containing {substring!r}, none raised")
+
+
+def check_full_partition_fits():
     """The control: a partition with every mutation type produces the grid."""
-    rates_module, _ = modules
-    rate = fit(rates_module, training)
+    rate = fit(TRAINING)
     assert len(rate.rates) == GRID_ROWS
     assert (~rate.rates["nt_site_before_boundary"]).sum() == SHIPPED_ROWS
 
 
-def test_empty_partition_raises(modules, training):
+def check_empty_partition_raises():
     """An era with no clades. This is the case ``eras_present`` skips."""
-    rates_module, _ = modules
-    with pytest.raises(ValueError, match="No trained weights found"):
-        fit(rates_module, training.iloc[0:0])
+    assert_raises("No trained weights found", lambda: fit(TRAINING.iloc[0:0]))
 
 
-def test_non_empty_but_incomplete_partition_also_raises(modules, training):
+def check_non_empty_but_incomplete_partition_also_raises():
     """#165's premise, falsified.
 
     Non-emptiness is not the precondition. These 200 rows are a real training
     frame and still cannot be fitted, because they do not observe every
     mutation type.
     """
-    rates_module, _ = modules
-    thin = training.head(200)
+    thin = TRAINING.head(200)
     assert len(thin) == 200, "the fixture must be big enough to slice"
-    assert set(thin["mut_type"].unique()) != set(training["mut_type"].unique())
-    with pytest.raises(ValueError, match="No trained weights found"):
-        fit(rates_module, thin)
+    assert set(thin["mut_type"].unique()) != set(TRAINING["mut_type"].unique())
+    assert_raises("No trained weights found", lambda: fit(thin))
 
 
-def test_all_twelve_mutation_types_is_the_real_precondition(modules, training):
+def check_all_twelve_mutation_types_is_the_real_precondition():
     """State the precondition positively, so a future change can be checked."""
-    rates_module, _ = modules
-    rate = rates_module.Rates(BOUNDARIES)
+    rate = RATES_MODULE.Rates(BOUNDARIES)
     grid_types = set(rate.rates["mut_type"].unique())
     assert len(grid_types) == 12
-    assert grid_types <= set(training["mut_type"].unique())
+    assert grid_types <= set(TRAINING["mut_type"].unique())
 
 
-def test_master_table_preflights_the_precondition():
+def check_master_table_preflights_the_precondition():
     """The guard must name the table, not just the mutation type.
 
     ``glm.py``'s own error says ``No trained weights found for mutation type
     CA``, which on a multi-cutoff run does not say *which* (cutoff, era) was too
-    thin -- and that is the only actionable part.
+    thin -- and that is the only actionable part. Run against the real script
+    rather than grepped out of its source, so a guard that stopped running
+    would fail here.
     """
-    source = (REPO_ROOT / "workflow" / "scripts" / "master_table.py").read_text()
-    assert "missing_types" in source
-    assert "too thin to fit" in source
-    guard = source.index("missing_types")
-    fit_call = source.index("rate.populate_rates(counts)")
-    assert guard < fit_call, "the guard must run before the fit it guards"
+    script = REPO_ROOT / "workflow" / "scripts" / "master_table.py"
+    with tempfile.TemporaryDirectory() as tmp:
+        thin_csv = Path(tmp) / "thin_curated_counts.csv"
+        TRAINING.head(200).to_csv(thin_csv, index=False)
+        out_csv = Path(tmp) / "master_table_omicron.csv"
+        stub = type(
+            "Snakemake",
+            (),
+            {
+                # The attribute names are master_table.py's own; a rename there
+                # fails this check rather than passing on a stale stub.
+                "input": type("I", (), {"curated_counts": str(thin_csv)})(),
+                "output": type("O", (), {"master_table": str(out_csv)})(),
+                "params": type(
+                    "P", (), {"lightswitch_boundaries": dict(BOUNDARIES)}
+                )(),
+                "log": [],
+            },
+        )()
+        saved = sys.modules.get("snakemake")
+        sys.modules["snakemake"] = stub
+        try:
+            message = assert_raises(
+                "too thin to fit",
+                lambda: runpy.run_path(
+                    str(script),
+                    init_globals={"snakemake": stub},
+                    run_name="__main__",
+                ),
+            )
+        finally:
+            if saved is None:
+                sys.modules.pop("snakemake", None)
+            else:
+                sys.modules["snakemake"] = saved
+
+    assert str(out_csv) in message, (
+        "the guard must name the table being fitted, which is what says which "
+        f"(cutoff, era) was too thin; got: {message}"
+    )
+    assert not out_csv.exists(), "a failed fit must not leave a partial table"
+
+
+CHECKS = [
+    ("a complete partition fits", check_full_partition_fits),
+    ("an empty partition raises", check_empty_partition_raises),
+    (
+        "a non-empty but incomplete partition also raises",
+        check_non_empty_but_incomplete_partition_also_raises,
+    ),
+    (
+        "all twelve mutation types is the real precondition",
+        check_all_twelve_mutation_types_is_the_real_precondition,
+    ),
+    (
+        "master_table.py preflights it and names the table",
+        check_master_table_preflights_the_precondition,
+    ),
+]
+
+
+def run_all_checks():
+    failures = []
+    for label, check in CHECKS:
+        try:
+            check()
+        except Exception as exc:  # noqa: BLE001 - report every check
+            failures.append(f"{label}: {exc}")
+            print(f"FAIL  {label}")
+            traceback.print_exc()
+        else:
+            print(f"ok    {label}")
+    return failures
+
+
+def test_thin_partition_fit():
+    """Pytest entry point.
+
+    This repo runs tests as standalone scripts and does not depend on pytest.
+    This wrapper exists so that anyone who does reach for ``pytest tests/``
+    gets a real result rather than a green run that collected nothing.
+    """
+    failures = run_all_checks()
+    assert not failures, "\n".join(failures)
+
+
+def main():
+    failures = run_all_checks()
+    if failures:
+        print(f"\nFAILED ({len(failures)} problem(s)):")
+        for failure in failures:
+            print(f"  - {failure}")
+        sys.exit(1)
+    print(
+        "\nPASSED: all twelve mutation types -- not non-emptiness -- is the "
+        "precondition for fitting a (cutoff, era) partition, and master_table.py "
+        "preflights it with a message that names the table."
+    )
+
+
+if __name__ == "__main__":
+    main()

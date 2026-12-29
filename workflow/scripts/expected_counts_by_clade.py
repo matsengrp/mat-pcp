@@ -77,7 +77,7 @@ input_keys = set(snakemake.input.keys())
 # (#167). It is a degenerate partition: one bucket, serving every clade. The
 # dispatch below is unchanged -- ``add_expected_count_by_era`` never inspects
 # its keys -- so this adds no second code path through the fitting itself.
-POOLED = "pooled"
+POOLED = rates_module.POOLED
 serves_pooled = f"curated_{POOLED}" in input_keys
 era_keys = sorted(k for k in input_keys if k.startswith("curated_") and k != f"curated_{POOLED}")
 if serves_pooled and era_keys:

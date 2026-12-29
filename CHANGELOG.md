@@ -124,12 +124,8 @@ and hence lower `delta_fitness_ratio`. Measured by rerunning
 negative expected counts (0.33% of rows) are gone.
 `aamutfit.ratio_fitness` keeps its pseudocount unchanged.
 
-**Removed**: the `neutral_model_strict_negative_rates` config key and the
-relative negative-rate gate in `get_rates_table.py`, both added by #165 to
-tolerate negatives, and the `n_negative_rates`, `n_new_negative_rates` and
-`n_fold_change_cells` columns of `glm/neutral_model_drift.csv`, which are now
-constant. `pearson_r` and `spearman_r` are unaffected -- adding a constant
-changes neither -- but per-parameter fold changes between two tables carry a
+`pearson_r` and `spearman_r` are unaffected -- adding a constant changes
+neither -- but per-parameter fold changes between two tables carry a
 smoothing-dependent offset that is larger the thinner the fit.
 
 #### Counts-based fitness per date cutoff (#167)

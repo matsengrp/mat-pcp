@@ -241,18 +241,29 @@ pcp_date_cutoffs:
 # which model is consumed, and `glm/upto_{cutoff}/era_fit_summary.csv` records
 # the choice per era in its `serving_model` column.
 #
-# Why 2022-06-01 on this tree. Splitting by era buys the Omicron spectrum and
-# costs estimation precision, and before mid-2022 the cost dominates. Across
-# the whole tree the two era models differ by a median factor of 0.97 with 12
-# of 384 rates beyond 2x -- real, but modest. The Omicron model refitted at
-# `2022-01-01`, on 71,250 curated mutations, differs from the full tree's
-# Omicron model at **175** of 384 rates, with a dynamic range of 42x against
-# the full tree's 1860x: the split's own signal is an order of magnitude
-# smaller than the noise it introduces there. That cutoff's pooled fit has
-# 2,581,275 mutations, a range of 1388x, and lands within 10 of 384 rates of
-# the full tree's Omicron model -- better estimated than the thin era fit and,
-# unlike the full tree's model, built only from sequences collected before the
-# cutoff.
+# Why 2022-06-01 on this tree. The point is not to fit a separate Omicron
+# model until there are enough Omicron sequences to fit an accurate one. At
+# `2022-01-01` the Omicron era is effectively one clade (`21K`, plus `21M` at
+# 11 samples): 71,250 curated mutations, against 2,716,030 on the full tree.
+# The model that comes out is badly estimated -- its dynamic range collapses
+# to 42x against the full tree's 1860x, its rarest rate quartile sits 7.3x
+# high, and 175 of its 384 rates differ from the full tree's Omicron model by
+# more than 2x, every one of them upward. Serving that cutoff its pooled fit
+# (2,581,275 mutations) forfeits the Omicron spectrum and gets a well-estimated
+# model instead; the trade is worth it only while the era is this thin.
+#
+# What is forfeited is not small, and is measured elsewhere: across the full
+# tree the two era models differ by median |ln ratio| 0.130, p95 0.61 -- see
+# `analysis/137-era-offsets/upstream/README.md`, which reproduces upstream's
+# 0.1317. The pooled fit at `2022-01-01` sits 0.138 from the full tree's
+# Omicron model, i.e. about as far as the plain pre-Omicron model does (0.130).
+# Pooling there recovers essentially none of the Omicron signal. That is the
+# expected consequence of not splitting, not a defect: the thin refit sits
+# 0.568 away, so pooling is still 4x closer.
+#
+# This is deliberately NOT a fallback to the full tree's model, which would be
+# better estimated still and would hand a 2021 cutoff a model fitted on
+# sequences through 2026 -- the leak EPIC #162 exists to close.
 #
 # The boundary bites exactly once on this ladder. At `2021-01-01` and
 # `2021-07-01` every clade is pre-Omicron, so the pooled and per-era frames are

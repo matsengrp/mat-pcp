@@ -6,8 +6,9 @@ cutoff refits the GLM on only the sequences collected before it. Whether that
 refit is usable is a question about *how far it moved*, and the answer differs
 by era and by cutoff: a cutoff whose corpus is nearly the whole tree should
 barely move, while an era represented by a single clade may move a long way.
-This table is that measurement, and it is i3's input for deciding what should
-serve a thinly-fitted cell -- which is why no choice is made here.
+This table is that measurement. Nothing here selects a model: it discloses how
+thin each refit is, and the serving decision is made in the Snakefile by
+``serves_pooled`` from the configured ``neutral_model_era_split_from``.
 
 Defined on the **384-row shipped rates table** (``mut_type,motif,unpaired,rate``)
 rather than the 512-row ``master_table``: the comparison is about what consumers

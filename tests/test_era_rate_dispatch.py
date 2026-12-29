@@ -792,7 +792,7 @@ def check_real_expected_counts_script_dispatches_two_eras():
                 sys.modules["snakemake"] = saved
 
 
-def _run_script(stub, tmp_name):
+def _run_script(stub):
     """Run the shipped ``expected_counts_by_clade.py`` under a stub snakemake."""
     saved = sys.modules.get("snakemake")
     sys.modules["snakemake"] = stub
@@ -857,8 +857,7 @@ def check_real_expected_counts_script_serves_pooled():
                 outputs={"csv": str(out)},
                 params={"lightswitch_boundaries": BOUNDARIES},
                 log_path=tmp / "pooled.log",
-            ),
-            "pooled",
+            )
         )
 
         result = pd.read_csv(out)
@@ -904,8 +903,7 @@ def check_real_expected_counts_script_serves_pooled():
                     outputs={"csv": str(tmp / "both.csv")},
                     params={"lightswitch_boundaries": BOUNDARIES},
                     log_path=tmp / "both.log",
-                ),
-                "both",
+                )
             )
         except ValueError as exc:
             if "pooled" not in str(exc):

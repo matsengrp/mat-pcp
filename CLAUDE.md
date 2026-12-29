@@ -1079,7 +1079,8 @@ mat-pcp/
     chain `count_mutations_clade → ... → annotate_counts → curate_counts →
     master_table → rates_table.csv` makes refitting the **default**, so
     `curate_counts`, `curate_counts_era` and `masked_nt_sites` are pinned
-    to literal full-tree paths rather than `rules.annotate_counts.output` /
+    to full-tree paths **on an arm** -- they carry `{cut_dir}` but never
+    `{arm_dir}` (#165) -- rather than `rules.annotate_counts.output` /
     `rules.build_count_table.output` — those references now carry `{arm_dir}`
     and would drag the whole GLM into every arm. A refit arm would still produce
     well-formed tables whose expected counts were normalized against rates

@@ -12,18 +12,21 @@ positivity holds by construction, and asserts it.
 
 **Why both halves are needed.** After the fix no real table can trip the
 assertion, so a passing pipeline run cannot show that it would fire -- the
-assertion would be unfalsifiable on its own. Test 1 therefore injects a negative
-through the GLM. Test 2 is the converse: the committed fixture is a real corpus
-thin enough that the *old* code produced 282 non-positive rates of 512 on it, so
-it is a positive control that would have failed before this change.
+assertion would be unfalsifiable on its own. One check therefore injects a
+negative through the GLM. Its converse is the committed fixture: a real corpus
+thin enough that the *old* code produced 282 non-positive rates of 512 on it,
+so it is a positive control that would have failed before this change.
+
+Run as a standalone script (``pixi run python tests/test_rate_positivity.py``);
+this repo does not depend on pytest, and CI runs every ``tests/test_*.py`` this
+way.
 """
 
 import sys
+import traceback
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = REPO_ROOT / "tests" / "data" / "glm_curated_counts_fixture.csv"
@@ -33,7 +36,7 @@ FIXTURE = REPO_ROOT / "tests" / "data" / "glm_curated_counts_fixture.csv"
 BOUNDARIES = {"CT": 13467, "AT": 21562, "CG": 21562, "GC": 21562}
 
 
-def _modules():
+def load_modules():
     """Import workflow/modules/{load,rates}.py the way pipeline scripts do."""
     sys.path.insert(0, str(REPO_ROOT / "workflow" / "modules"))
     try:
@@ -48,23 +51,44 @@ def _modules():
         sys.path.pop(0)
 
 
-@pytest.fixture(scope="module")
-def modules():
-    return _modules()
+LOAD_MODULE, RATES_MODULE = load_modules()
+TRAIN = LOAD_MODULE.load_curated_muts(str(FIXTURE))
 
 
-@pytest.fixture(scope="module")
-def train(modules):
-    load_module, _ = modules
-    return load_module.load_curated_muts(str(FIXTURE))
+def fitted():
+    rate = RATES_MODULE.Rates(BOUNDARIES)
+    rate.populate_rates(TRAIN)
+    return rate
 
 
-def test_fixture_fit_is_strictly_positive(modules, train):
+def fit_with_one_injected_negative():
+    """Fit with the GLM patched to emit one negative predicted count.
+
+    Injected through the GLM rather than by writing into ``rate`` afterwards,
+    so the path under test is the one production uses: ``populate_rates`` reads
+    ``predicted_count_raw``, rescales it, and checks the result. Returns the
+    ``ValueError`` message.
+    """
+    glm_module = RATES_MODULE.glm
+    real_predict = glm_module.GeneralLinearModel.predict
+
+    def predict_one_negative(self, df, lightswitch_boundaries):
+        real_predict(self, df, lightswitch_boundaries)
+        df.loc[df.index[0], "predicted_count_raw"] = -1.0
+
+    glm_module.GeneralLinearModel.predict = predict_one_negative
+    try:
+        RATES_MODULE.Rates(BOUNDARIES).populate_rates(TRAIN)
+    except ValueError as exc:
+        return str(exc)
+    finally:
+        glm_module.GeneralLinearModel.predict = real_predict
+    raise AssertionError("a negative predicted count did not raise")
+
+
+def check_fixture_fit_is_strictly_positive():
     """The real corpus that used to produce 282 non-positive rates of 512."""
-    _, rates_module = modules
-    rate = rates_module.Rates(BOUNDARIES)
-    rate.populate_rates(train)
-
+    rate = fitted()
     assert len(rate.rates) == 512
     assert (rate.rates["rate"] > 0).all(), (
         "the fixture is deliberately thin; before #166 it produced 282 "
@@ -72,71 +96,35 @@ def test_fixture_fit_is_strictly_positive(modules, train):
     )
 
 
-def test_assertion_fires_on_an_injected_negative(modules, train, monkeypatch):
+def check_assertion_fires_and_names_the_offending_cell():
     """Without this the assertion could never be shown to work.
 
-    Injected through the GLM rather than by writing into ``rate`` afterwards,
-    so the path under test is the one production uses: ``populate_rates`` reads
-    ``predicted_count_raw``, rescales it, and checks the result.
+    A count alone cannot be acted on, so the message must also say which cell:
+    both halves are checked on one injection rather than on two identical ones.
     """
-    _, rates_module = modules
-    glm_module = rates_module.glm
-    real_predict = glm_module.GeneralLinearModel.predict
-
-    def predict_one_negative(self, df, lightswitch_boundaries):
-        real_predict(self, df, lightswitch_boundaries)
-        df.loc[df.index[0], "predicted_count_raw"] = -1.0
-
-    monkeypatch.setattr(
-        glm_module.GeneralLinearModel, "predict", predict_one_negative
-    )
-
-    rate = rates_module.Rates(BOUNDARIES)
-    with pytest.raises(ValueError, match="non-positive rates"):
-        rate.populate_rates(train)
+    message = fit_with_one_injected_negative()
+    assert "non-positive rates" in message, message
+    grid = RATES_MODULE.Rates(BOUNDARIES).rates.iloc[0]
+    assert str(grid["mut_type"]) in message, message
+    assert str(grid["motif"]) in message, message
 
 
-def test_assertion_names_the_offending_cell(modules, train, monkeypatch):
-    """A count alone cannot be acted on; the message has to say which cell."""
-    _, rates_module = modules
-    glm_module = rates_module.glm
-    real_predict = glm_module.GeneralLinearModel.predict
-
-    def predict_one_negative(self, df, lightswitch_boundaries):
-        real_predict(self, df, lightswitch_boundaries)
-        df.loc[df.index[0], "predicted_count_raw"] = -1.0
-
-    monkeypatch.setattr(
-        glm_module.GeneralLinearModel, "predict", predict_one_negative
-    )
-
-    rate = rates_module.Rates(BOUNDARIES)
-    with pytest.raises(ValueError) as excinfo:
-        rate.populate_rates(train)
-
-    message = str(excinfo.value)
-    grid = rates_module.Rates(BOUNDARIES).rates.iloc[0]
-    assert str(grid["mut_type"]) in message
-    assert str(grid["motif"]) in message
-
-
-def test_rate_offset_matches_its_definition(modules, train):
+def check_rate_offset_matches_its_definition():
     """``rate_offset`` is what the reference pin subtracts, so it must be exact.
 
     Asserted against the definition rather than against a frozen number: it
     moves with the training set by construction.
     """
-    _, rates_module = modules
-    rate = rates_module.Rates(BOUNDARIES)
-    rate.populate_rates(train)
-
-    scale = len(train) / train["actual_count"].sum()
-    expected = rates_module.glm.LOG_COUNT_OFFSET * scale
-    assert rate.rate_offset == pytest.approx(expected, rel=1e-12)
+    rate = fitted()
+    scale = len(TRAIN) / TRAIN["actual_count"].sum()
+    expected = RATES_MODULE.glm.LOG_COUNT_OFFSET * scale
+    assert abs(rate.rate_offset - expected) <= 1e-12 * abs(expected), (
+        f"rate_offset {rate.rate_offset!r} != {expected!r}"
+    )
     assert rate.rate_offset > 0
 
 
-def test_offset_is_the_only_difference_from_the_reference_quantity(modules, train):
+def check_offset_is_the_only_difference_from_the_reference_quantity():
     """Subtracting the offset recovers what SARS2-mut-fitness-v2 calls the rate.
 
     This is what makes the deviation a documented constant rather than a change
@@ -145,13 +133,10 @@ def test_offset_is_the_only_difference_from_the_reference_quantity(modules, trai
     implementation's own table on this basis.
 
     Compared only where the reference quantity carries signal. Everywhere else
-    the comparison is against a lossy value, which is the next test's subject.
+    the comparison is against a lossy value, which is the next check's subject.
     """
-    _, rates_module = modules
-    rate = rates_module.Rates(BOUNDARIES)
-    rate.populate_rates(train)
-
-    scale = len(train) / train["actual_count"].sum()
+    rate = fitted()
+    scale = len(TRAIN) / TRAIN["actual_count"].sum()
     reference_rate = (rate.rates["rate"] - rate.rate_offset).values
     round_trip = (rate.rates["expected_count"] * scale).values
 
@@ -172,7 +157,7 @@ def test_offset_is_the_only_difference_from_the_reference_quantity(modules, trai
     )
 
 
-def test_recovering_the_raw_count_by_addition_would_lose_precision(modules, train):
+def check_recovering_the_raw_count_by_addition_would_lose_precision():
     """Why ``glm.predict`` keeps ``exp(Xw)`` instead of recovering it.
 
     ``expected_count + LOG_COUNT_OFFSET`` looks equivalent and is not: it is a
@@ -182,11 +167,8 @@ def test_recovering_the_raw_count_by_addition_would_lose_precision(modules, trai
     extreme ``(x - 0.5) + 0.5`` is exactly ``0.0`` -- which would fail the
     strict positivity assertion this module exists to check.
     """
-    _, rates_module = modules
-    rate = rates_module.Rates(BOUNDARIES)
-    rate.populate_rates(train)
-
-    scale = len(train) / train["actual_count"].sum()
+    rate = fitted()
+    scale = len(TRAIN) / TRAIN["actual_count"].sum()
     accurate = (rate.rates["rate"] - rate.rate_offset).values
     round_trip = (rate.rates["expected_count"] * scale).values
     relative_error = np.abs(accurate - round_trip) / np.maximum(
@@ -197,26 +179,76 @@ def test_recovering_the_raw_count_by_addition_would_lose_precision(modules, trai
     assert relative_error.max() > 0.2
 
     # The exact-zero case, at the precision where it actually bites.
-    tiny = np.finfo(float).eps * rates_module.glm.LOG_COUNT_OFFSET / 4
+    tiny = np.finfo(float).eps * RATES_MODULE.glm.LOG_COUNT_OFFSET / 4
     assert (tiny - 0.5) + 0.5 == 0.0
     assert tiny > 0
 
 
-def test_predicted_count_raw_does_not_leak_into_the_rate_grid(modules, train):
+def check_predicted_count_raw_does_not_leak_into_the_rate_grid():
     """The helper column is internal; master_table.csv's schema is unchanged."""
-    _, rates_module = modules
-    rate = rates_module.Rates(BOUNDARIES)
-    rate.populate_rates(train)
-    assert "predicted_count_raw" not in rate.rates.columns
+    assert "predicted_count_raw" not in fitted().rates.columns
 
 
-def test_shipped_configs_set_no_negative_rate_tolerance():
-    """#165's tolerance machinery is gone; nothing may reintroduce it."""
-    import yaml
+CHECKS = [
+    ("the thin fixture fits strictly positive", check_fixture_fit_is_strictly_positive),
+    (
+        "an injected negative raises and names the cell",
+        check_assertion_fires_and_names_the_offending_cell,
+    ),
+    ("rate_offset matches its definition", check_rate_offset_matches_its_definition),
+    (
+        "the offset is the only difference from the reference quantity",
+        check_offset_is_the_only_difference_from_the_reference_quantity,
+    ),
+    (
+        "recovering the raw count by addition would lose precision",
+        check_recovering_the_raw_count_by_addition_would_lose_precision,
+    ),
+    (
+        "predicted_count_raw does not leak into the rate grid",
+        check_predicted_count_raw_does_not_leak_into_the_rate_grid,
+    ),
+]
 
-    for path in sorted((REPO_ROOT / "config").glob("*.yaml")):
-        with open(path) as f:
-            cfg = yaml.safe_load(f) or {}
-        assert "neutral_model_strict_negative_rates" not in cfg, (
-            f"{path.name} still sets the #165 gate key, which #166 removed"
-        )
+
+def run_all_checks():
+    failures = []
+    for label, check in CHECKS:
+        try:
+            check()
+        except Exception as exc:  # noqa: BLE001 - report every check
+            failures.append(f"{label}: {exc}")
+            print(f"FAIL  {label}")
+            traceback.print_exc()
+        else:
+            print(f"ok    {label}")
+    return failures
+
+
+def test_rate_positivity():
+    """Pytest entry point.
+
+    This repo runs tests as standalone scripts and does not depend on pytest.
+    This wrapper exists so that anyone who does reach for ``pytest tests/``
+    gets a real result rather than a green run that collected nothing.
+    """
+    failures = run_all_checks()
+    assert not failures, "\n".join(failures)
+
+
+def main():
+    failures = run_all_checks()
+    if failures:
+        print(f"\nFAILED ({len(failures)} problem(s)):")
+        for failure in failures:
+            print(f"  - {failure}")
+        sys.exit(1)
+    print(
+        "\nPASSED: every rate is strictly positive by construction, the "
+        "assertion fires and names its cell when one is injected, and the "
+        "offset is the only difference from the reference quantity."
+    )
+
+
+if __name__ == "__main__":
+    main()

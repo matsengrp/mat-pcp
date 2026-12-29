@@ -88,7 +88,7 @@ rate = rates_module.Rates(lightswitch_boundaries)
 # one small clade may simply not have observed some mutation type yet. The guard
 # is here rather than in ``rates.py`` so the message can name the table being
 # built, which is what says *which* (cutoff, era) is too thin.
-expected_types = set(rate.rates["mut_type"].unique())
+expected_types = set(rates_module.mut_types)
 present_types = set(counts["mut_type"].unique())
 missing_types = sorted(expected_types - present_types)
 if missing_types:

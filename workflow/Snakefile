@@ -1278,7 +1278,8 @@ def curated_counts_by_era_inputs(wildcards):
     cutoff would otherwise be served the **full tree's** training frames -- the
     neutral model would be keyed by cutoff everywhere except where it is actually
     consumed (#167). No ``{arm_dir}``: an arm reads the full tree's per-era
-    curated tables unchanged, which is the asymmetry argued above ``arm_dir_of``.
+    curated tables unchanged, which is the asymmetry argued in the comment
+    block below, above ``arm_dir_of``.
     """
     outdir = tree_outdir(wildcards.tree)
     cut_dir = cut_dir_of(wildcards)
@@ -1420,18 +1421,22 @@ def serves_pooled(wildcards):
     corpus collected before the same date and reads the full tree's model
     anyway.
 
-    **Why a cutoff may be better served by one pooled model than by two era
-    models.** Splitting by era buys the Omicron spectrum and costs estimation
-    precision, and early in the pandemic the cost dominates. Measured on the
-    public tree: across the whole tree the two era models differ by a median
-    factor of 0.97 with 12 of 384 rates beyond 2x, so the split is a real but
-    modest effect -- while the Omicron model refitted at ``2022-01-01``, on
-    71,250 curated mutations, differs from the full tree's Omicron model at
-    **175** of 384 rates. The split's own signal is an order of magnitude
-    smaller than the noise it introduces there. That cutoff's pooled fit has
-    2,581,275 mutations and lands within 10 of 384, so it is both the
-    better-estimated model and one a forecaster standing at that date could
-    actually have built.
+    **Why.** Do not fit a separate per-era model until the era has enough
+    sequences to fit an accurate one. Measured on the public tree: at
+    ``2022-01-01`` the Omicron era is effectively one clade, 71,250 curated
+    mutations against the full tree's 2,716,030, and its refit is badly
+    estimated -- dynamic range 42x against 1860x, rarest rate quartile 7.3x
+    high, 175 of 384 rates more than 2x from the full tree's Omicron model and
+    every one of them upward. The pooled fit there has 2,581,275 mutations.
+
+    Pooling forfeits the Omicron spectrum, which is a real effect (median
+    |ln ratio| 0.130 across the full tree's two eras; see
+    ``analysis/137-era-offsets/upstream/README.md``). The pooled fit at
+    ``2022-01-01`` therefore sits about as far from the full tree's Omicron
+    model as the plain pre-Omicron model does, 0.138 against 0.130 -- the
+    expected consequence of not splitting. It is still 4x closer than the thin
+    refit's 0.568, and it is well estimated, which is what the thin refit is
+    not.
 
     This is deliberately **not** a fallback to the full tree's model, which
     would be better estimated still and would hand a 2021 cutoff a model fitted
