@@ -1472,6 +1472,36 @@ def neutral_model_clades(wildcards):
     return clades_w_adequate_counts_upto(wildcards, cutoff)
 
 
+def roster_checkpoint_inputs(wildcards, cutoffs=None):
+    """The clade rosters this rule's ``params`` functions will read.
+
+    Snakemake evaluates ``input`` while it builds the DAG but ``params`` when it
+    *submits* a job. An input function may therefore resolve a checkpoint freely
+    -- Snakemake defers the job and re-plans once the checkpoint lands -- while a
+    params function that resolves one raises ``WorkflowError: Rule parameter
+    depends on checkpoint but checkpoint output is not defined as input file for
+    the rule`` whenever that checkpoint is still queued. Declaring the roster as
+    an input is what buys the params the same deferral.
+
+    That failure needs the roster to be *stale or absent* at submission time, so
+    it hides completely on a tree whose checkpoints are already up to date and
+    fires on a build from scratch -- which is how it reached a production run
+    (6,795 jobs, died at 849) rather than CI.
+
+    The paths are literals, never ``checkpoints.*.get()``, which would raise in
+    exactly the situation this exists to prevent. ``cutoffs`` defaults to
+    whether this invocation carries a ``{cut_dir}``; a rule that fans over every
+    cutoff without carrying the wildcard passes ``cutoffs=True``.
+    """
+    outdir = tree_outdir(wildcards.tree)
+    if cutoffs is None:
+        cutoffs = bool(getattr(wildcards, "cut_dir", ""))
+    paths = [os.path.join(outdir, "mat/clade_counts.csv")]
+    if cutoffs:
+        paths.append(os.path.join(outdir, "mat/clade_counts_by_cutoff.csv"))
+    return paths
+
+
 def path_clades(wildcards):
     """The clade roster for this (tree, arm_dir, cut_dir) invocation (#163).
 
@@ -2567,7 +2597,8 @@ rule subsample_correlations:
     that has no bearing on a correlation between two tables.
     """
     input:
-        fitness=arm_fitness_tables
+        fitness=arm_fitness_tables,
+        rosters=roster_checkpoint_inputs
     output:
         summary=os.path.join(OUTDIR, "correlation_summary.csv")
     params:
@@ -3171,7 +3202,8 @@ rule era_fit_summary:
     assuming the era table beside it is the one to use.
     """
     input:
-        era_rate_table_inputs
+        era_rate_table_inputs,
+        rosters=roster_checkpoint_inputs
     output:
         summary=os.path.join(OUTDIR, "glm/{cut_dir}era_fit_summary.csv")
     params:
@@ -3308,7 +3340,8 @@ rule neutral_model_drift:
     ``2022-07-01`` on no cell moves a single parameter that far.
     """
     input:
-        neutral_model_drift_inputs
+        neutral_model_drift_inputs,
+        rosters=lambda wc: roster_checkpoint_inputs(wc, cutoffs=True)
     output:
         drift=os.path.join(OUTDIR, "glm/neutral_model_drift.csv")
     params:
@@ -3491,7 +3524,8 @@ rule censor_table:
         usher_masked_sites=config["usher_masked_sites"],
         gtf=rules.edit_ref_gtf.output.gtf,
         ref_fasta=rules.get_ref_fasta.output.ref_fasta,
-        founders=lambda wc: list(_gene_founder_slice_map(wc).values())
+        founders=lambda wc: list(_gene_founder_slice_map(wc).values()),
+        rosters=roster_checkpoint_inputs
     output:
         table=os.path.join(OUTDIR, "pcps/{gene}/censored_mutations.csv"),
         clades=os.path.join(OUTDIR, "pcps/{gene}/censored_mutations.clades.txt")

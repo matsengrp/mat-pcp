@@ -83,6 +83,27 @@ change every fit was on a full tree, where all twelve always appear, so the case
 could not be reached. `master_table.py` now preflights it and names the table it
 could not fit.
 
+#### A rule's `params` may not resolve a checkpoint that is not its input
+
+Snakemake evaluates `input` while it builds the DAG but `params` when it
+*submits* a job. An input function may resolve a checkpoint freely -- Snakemake
+defers the job and re-plans once the checkpoint lands -- but a params function
+that resolves one raises `WorkflowError: Rule parameter depends on checkpoint
+but checkpoint output is not defined as input file for the rule` whenever that
+checkpoint is still queued.
+
+Four rules did this: `era_fit_summary` and `neutral_model_drift` (added here),
+and `subsample_correlations` (#151) and `censor_table` (#144), which carried the
+same defect latent. Each now declares the roster it reads via
+`roster_checkpoint_inputs`.
+
+The failure needs the checkpoint to be *mid-execution* when the dependent job
+becomes ready, so it is invisible on a tree whose checkpoints are up to date and
+whose checkpoint finishes instantly -- the whole CI fixture. On
+`public_2026-08-06` the same checkpoint ran for 25 minutes and the run died at
+849 of 6,795 jobs. `tests/test_checkpoint_params_guard.py` now checks the
+property statically, which also covers rules not yet written.
+
 #### Neutral rates are strictly positive (#166)
 
 **`rate` changes definition, and with it every counts-based fitness value.**
