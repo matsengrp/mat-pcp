@@ -10,7 +10,6 @@ import pandas as pd
 import numpy as np
 from importlib import util as importlib_util
 
-
 def _load_glm_module():
     """Load the glm module from the same directory."""
     # Get the directory containing this file
@@ -111,6 +110,9 @@ class Rates:
         )
 
         self.glm = None
+        # Set by ``populate_rates``: how far ``rate`` sits above the quantity
+        # SARS2-mut-fitness-v2 calls the rate. See there (#166).
+        self.rate_offset = None
 
     def populate_rates(self, df_train):
         """
@@ -144,32 +146,57 @@ class Rates:
         # Drop temporary nt_site column
         self.rates.drop(columns=["nt_site"], inplace=True)
 
-        # Store raw predicted count as rate
-        self.rates["rate"] = self.rates["expected_count"]
+        # The rate is the GLM's fitted ``E[count] + LOG_COUNT_OFFSET``, kept
+        # rather than inverted back to ``E[count]``.
+        #
+        # **This is a deliberate deviation from SARS2-mut-fitness-v2** (#166).
+        # The GLM fits ``log(actual_count + LOG_COUNT_OFFSET)`` by regularized
+        # least squares, and the reference inverts that transform pointwise as
+        # ``exp(Xw) - LOG_COUNT_OFFSET``. Since ``exp(Xw) > 0``, the result is
+        # negative at every condition whose predicted raw count falls below the
+        # offset -- which happens wherever the training data is thin, and did on
+        # 13 of 31 tables of the public tree. A rate here is linear, not log, so
+        # a negative one is meaningless rather than merely unusual, and it
+        # propagates: ``expected_counts_for_clade`` turns it into a negative
+        # expected count, and the DASM whichmut loss takes its log and gets NaN.
+        #
+        # Keeping the offset makes the rate strictly positive by construction,
+        # with no free parameter and no per-cell special case. It is a smoothing
+        # estimator: the half-count the GLM already assumed stays in, so the
+        # rate is biased up by a constant that matters only where the fit saw
+        # essentially no data. ``tests/test_glm_reference_equivalence.py``
+        # accounts for the offset explicitly rather than tolerating it.
+        self.rates["rate"] = self.rates["predicted_count_raw"]
+        self.rates.drop(columns=["predicted_count_raw"], inplace=True)
 
         # Rescale rates by total number of mutations and number of sites
         # (matches v2 populate_rates normalization)
         tot_mut = df_train["actual_count"].sum()
         n_sites = df_train.shape[0]
 
+        scale = n_sites / tot_mut if tot_mut > 0 else 1.0
         if tot_mut > 0:
-            self.rates["rate"] = self.rates["rate"] * n_sites / tot_mut
+            self.rates["rate"] = self.rates["rate"] * scale
+        # What ``rate`` would have to drop to equal the reference's. Exposed for
+        # the reference pin, which cannot recompute it without restating this
+        # normalization.
+        self.rate_offset = glm.LOG_COUNT_OFFSET * scale
 
-        # Validate: warn about significantly negative rates
-        # Note: Sparse data can cause negative rates in GLM predictions
-        # Original issue #55 had TA/TG rates of -0.003 to -0.004
-        NEGATIVE_RATE_TOLERANCE = -1e-6
-        negative_rates = self.rates[self.rates["rate"] < NEGATIVE_RATE_TOLERANCE]
-        if len(negative_rates) > 0:
-            # Log warning but don't fail (sparse test data can have unstable predictions)
-            import sys
-            negative_summary = negative_rates[
+        # The invariant, asserted where every rate table is born: this one call
+        # covers ``master_table*.csv``, ``rates_table*.csv`` and the sliding
+        # window path at once. Wording matches
+        # ``scripts/compare_rates_to_upstream_eras.py``, which has long required
+        # the same thing of the tables it reads.
+        if not (self.rates["rate"] > 0).all():
+            nonpositive = self.rates[self.rates["rate"] <= 0][
                 ["mut_type", "motif", "unpaired", "nt_site_before_boundary", "rate"]
-            ].head(10)
-            print(f"WARNING: {len(negative_rates)} conditions have negative rates (threshold: {NEGATIVE_RATE_TOLERANCE})",
-                  file=sys.stderr)
-            print(f"First 10 negative rates:\n{negative_summary.to_string()}", file=sys.stderr)
-            print("Note: This can occur with sparse training data", file=sys.stderr)
+            ]
+            raise ValueError(
+                f"{len(nonpositive)} of {len(self.rates)} conditions have "
+                f"non-positive rates; a rate is linear, so a non-positive one "
+                f"is meaningless and makes every log-ratio downstream "
+                f"undefined:\n{nonpositive.head(10).to_string(index=False)}"
+            )
 
         # Add condition tuple column for lookup
         cond_cols = ["mut_type", "motif", "unpaired", "nt_site_before_boundary"]

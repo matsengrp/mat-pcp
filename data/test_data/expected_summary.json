@@ -1,5 +1,5 @@
 {
-  "_comment": "Expected results with config_test_data.yaml (max_clades=3, subset_frac=0.1). Regenerated for v3 (issue #101): single unified count table (counts_all.csv), GLM as the sole neutral expectation with column predicted_count renamed expected_count, and masking computed once. The fitness table no longer has a predicted_count column; expected_count_sum now holds the GLM value (formerly predicted_count_sum). Delta-fitness columns renamed (#89): delta_fitness->delta_fitness_bayesian, naive_delta_fitness->delta_fitness_ratio (pure rename, values unchanged). Paths are written unversioned; validate_test.py normalizes the version prefix.",
+  "_comment": "Expected results with config_test_data.yaml (max_clades=3, subset_frac=0.1). Regenerated for v3 (issue #101): single unified count table (counts_all.csv), GLM as the sole neutral expectation with column predicted_count renamed expected_count, and masking computed once. The fitness table no longer has a predicted_count column; expected_count_sum now holds the GLM value (formerly predicted_count_sum). Delta-fitness columns renamed (#89): delta_fitness->delta_fitness_bayesian, naive_delta_fitness->delta_fitness_ratio (pure rename, values unchanged). Paths are written unversioned; validate_test.py normalizes the version prefix. v13 (#166): rate_sum and the three aamut_fitness sums moved because the neutral rate now keeps the GLM's half-count instead of subtracting it back off. The rate shift is exactly 384 cells x 315.566667 = 121177.6, the offset implied by this config's 18934 synonymous training rows carrying 30 mutations -- a far larger relative shift than any real corpus sees.",
   "results_directory": "results/test_data",
   "files": {
     "results/test_data/pcps/S/all_pcps.csv.gz": {
@@ -71,7 +71,7 @@
       "TG"
     ],
     "num_motifs": 64,
-    "rate_sum": 233.59591018968132,
+    "rate_sum": 121411.19591018968,
     "checksum": "357d681e21554afb637e41e3cf1d17c8"
   },
   "clade_founder_nts_summary": {
@@ -157,11 +157,11 @@
       "20A_aamut_fitness.csv"
     ],
     "num_clade_files": 3,
-    "expected_count_sum": 165.0119396361689,
+    "expected_count_sum": 238.93549753802353,
     "actual_count_sum": 91.0,
-    "delta_fitness_ratio_sum": -225.07254811893372,
-    "delta_fitness_bayesian_sum": -2414.839219695058,
-    "checksum": "69d408d35a9dcd3435fe23da29b051c5"
+    "delta_fitness_ratio_sum": -376.74871573445165,
+    "delta_fitness_bayesian_sum": -4659.320849446391,
+    "checksum": "a4e65dacbaced5784f26555549ed9dae"
   },
   "num_clade_sample_files": 3,
   "empty_clade_files": []

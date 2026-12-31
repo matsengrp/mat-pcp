@@ -1127,6 +1127,118 @@ def validate_orf1b_founder_slice(output_dir):
     return differences, summary
 
 
+def validate_serving_model(output_dir):
+    """``era_fit_summary.csv`` says which model serves each era's clades (#167).
+
+    A cutoff before ``neutral_model_era_split_from`` serves every clade from its
+    own pooled fit, while still fitting and shipping the per-era tables that
+    ``neutral_model_drift.csv`` measures. So the per-era tables being *present*
+    says nothing about whether they are the ones to use, and ``serving_model``
+    is the only place that distinction is written down. A downstream trainer
+    reads it to decide which neutral archive to build, which makes it a
+    published contract rather than a diagnostic.
+
+    Four properties, each silent on its own:
+
+    1. **The column exists in every summary**, so a consumer never has to guess
+       what its absence means on an older tree.
+    2. **It is empty exactly when the era has no clades.** An era with clades and
+       no serving model is a hole; an empty era with one names a model for
+       nothing.
+    3. **The full tree never says ``pooled``.** Pooling is a response to a thin
+       cutoff; the full tree is the thing cutoffs are thin *relative to*, so a
+       pooled full tree means the cutoff test leaked onto the full-tree path.
+    4. **One cutoff speaks with one voice.** The choice is a property of the
+       cutoff, not of an era, so two eras of one cutoff disagreeing means it was
+       derived per-era somewhere instead of from ``serves_pooled``.
+
+    Then the anti-vacuity check that matters: **both values must appear across
+    the run**. ``config_test_data.yaml`` sets the key so that ``2021-06-01`` is
+    pooled and ``2022-06-01`` is not, so a run where every row says ``own_era``
+    means the config key never reached the DAG -- which is exactly how this
+    feature would fail, since on this single-era tree the pooled and per-era
+    curated tables are byte-identical and no output would move.
+    """
+    import pandas as pd
+
+    diffs = []
+    summaries = {}
+    full = os.path.join(output_dir, "glm/era_fit_summary.csv")
+    if os.path.isfile(full):
+        summaries["full_tree"] = full
+    glm_dir = os.path.join(output_dir, "glm")
+    if os.path.isdir(glm_dir):
+        for name in sorted(os.listdir(glm_dir)):
+            if not name.startswith("upto_"):
+                continue
+            path = os.path.join(glm_dir, name, "era_fit_summary.csv")
+            if os.path.isfile(path):
+                summaries[name] = path
+    if not summaries:
+        return [], ""
+
+    ALLOWED = {"own_era", "pooled", ""}
+    seen = set()
+    for label, path in summaries.items():
+        df = pd.read_csv(path, keep_default_na=False)
+        if "serving_model" not in df.columns:
+            diffs.append(
+                f"{label}: era_fit_summary.csv has no serving_model column, so "
+                f"a consumer cannot tell which neutral model this cutoff's "
+                f"clades are served by"
+            )
+            continue
+        values = [str(v) for v in df["serving_model"]]
+        bad = sorted({v for v in values if v not in ALLOWED})
+        if bad:
+            diffs.append(
+                f"{label}: serving_model carries {bad}, not one of "
+                f"{sorted(ALLOWED)}"
+            )
+        for _, row in df.iterrows():
+            has_clades = int(row["n_clades"]) > 0
+            served = str(row["serving_model"])
+            if has_clades and not served:
+                diffs.append(
+                    f"{label}: era {row['era']!r} has {row['n_clades']} clades "
+                    f"but no serving_model, so nothing says which fit serves them"
+                )
+            if not has_clades and served:
+                diffs.append(
+                    f"{label}: era {row['era']!r} has no clades yet names "
+                    f"serving_model {served!r}"
+                )
+        non_empty = {v for v in values if v}
+        if len(non_empty) > 1:
+            diffs.append(
+                f"{label}: eras disagree on serving_model ({sorted(non_empty)}). "
+                f"The choice is a property of the cutoff, so it must be the same "
+                f"for every era of one summary"
+            )
+        if label == "full_tree" and "pooled" in non_empty:
+            diffs.append(
+                "the full tree's era_fit_summary.csv says serving_model "
+                "'pooled'. Pooling answers a thin cutoff; the full-tree path "
+                "must always split by era"
+            )
+        seen |= non_empty
+
+    note = (
+        f"{len(summaries)} era summary/summaries, serving_model values "
+        f"{sorted(seen) if seen else 'none'}"
+    )
+    if len(summaries) > 1 and seen and seen != {"own_era", "pooled"}:
+        diffs.append(
+            f"glm/era_fit_summary.csv carries serving_model values "
+            f"{sorted(seen)} across {len(summaries)} summaries; both own_era "
+            f"and pooled must appear or this run does not distinguish the "
+            f"pooled path from the per-era one -- a config that stopped "
+            f"setting neutral_model_era_split_from, or a serves_pooled that "
+            f"stopped returning True, looks exactly like this"
+        )
+    return diffs, note
+
+
 def validate_era_rate_tables(output_dir):
     """Check the per-era neutral rate tables against the run's own era summary.
 
@@ -1401,6 +1513,114 @@ def validate_founder_codon_background(output_dir):
     )
 
 
+def _actual_count_total(path):
+    """``sum(actual_count)`` over a curated-counts or expected-counts table.
+
+    Both carry the column, and for the same reason: each is a grid of candidate
+    mutations with the observed count attached, so summing it is the one
+    quantity that is monotone in the corpus (#167).
+
+    Not the row count, which #165's test plan predicted would shrink at a
+    truncating cutoff. Measured: it does not. ``curated_counts.csv`` is a
+    *grid* -- one row per (site, mutation) that passed the site filters, pooled
+    over clades -- so its length is a function of the clade roster and the
+    reference genome, not of how many samples were collected. On the test tree
+    it is 87,777 rows at the full tree and at both cutoffs. What truncating the
+    corpus moves is the counts *in* the grid: 57 observed mutations at the full
+    tree, 54 at ``2021-06-01``, 57 again at the degenerate ``2022-06-01``.
+    """
+    import pandas as pd
+
+    return int(pd.read_csv(path, usecols=["actual_count"])["actual_count"].sum())
+
+
+def validate_neutral_model_drift(output_dir, degenerate, truncating):
+    """``neutral_model_drift.csv`` moves at a truncating cutoff and not at a
+    degenerate one (#165).
+
+    A check that passed on both would measure nothing: it is the *contrast*
+    that says the drift columns are computed from each cutoff's own refit
+    rather than from one table compared with itself. ``pearson_r == 1`` at a
+    degenerate cutoff is implied by the byte-equality asserted above, so the
+    informative half is the truncating one.
+    """
+    path = os.path.join(output_dir, "glm/neutral_model_drift.csv")
+    if not os.path.isfile(path):
+        # Not a skip: this is only reached from validate_cutoff_pcps, which has
+        # already returned early when no cutoff summary exists. So cutoffs ARE
+        # configured, and the file's absence means the #165 measurement was
+        # never built -- a target dropped from cutoff_targets() -- rather than
+        # that there was nothing to measure.
+        return [
+            "glm/neutral_model_drift.csv is missing although cutoffs are "
+            "configured (this run produced a cutoff summary), so the #165 "
+            "neutral-model comparison went unchecked rather than passing"
+        ], "MISSING: glm/neutral_model_drift.csv"
+
+    import pandas as pd
+
+    drift = pd.read_csv(path)
+    diffs = []
+    required = {
+        "cutoff", "era", "source", "pearson_r", "spearman_r",
+        "max_abs_log2_fold_change", "n_params_over_2x",
+    }
+    missing = required - set(drift.columns)
+    if missing:
+        return [f"glm/neutral_model_drift.csv is missing columns {sorted(missing)}"], ""
+
+    if not (drift["source"].isin({"refit", "absent"})).all():
+        bad = sorted(set(drift["source"]) - {"refit", "absent"})
+        diffs.append(
+            f"glm/neutral_model_drift.csv has source values {bad}; a cutoff "
+            f"refits every era present and substitutes nothing, so the only "
+            f"values are refit and absent"
+        )
+
+    refit = drift[drift["source"] == "refit"]
+    for cutoff in degenerate:
+        rows = refit[refit["cutoff"].astype(str) == cutoff]
+        if rows.empty:
+            continue
+        moved = rows[
+            (rows["pearson_r"] != 1.0) | (rows["max_abs_log2_fold_change"] != 0.0)
+        ]
+        if not moved.empty:
+            diffs.append(
+                f"{cutoff} selected every sample, so its refit must reproduce "
+                f"the full tree's rates exactly; drift rows say otherwise:\n"
+                f"{moved.to_string(index=False)}"
+            )
+
+    n_moved = 0
+    for cutoff in truncating:
+        rows = refit[refit["cutoff"].astype(str) == cutoff]
+        if rows.empty:
+            continue
+        if (rows["max_abs_log2_fold_change"] == 0.0).all():
+            diffs.append(
+                f"{cutoff} truncates the corpus, yet every rate in its refit "
+                f"matches the full tree's to the digit -- the drift table is "
+                f"comparing the full tree with itself"
+            )
+        else:
+            n_moved += 1
+
+    if truncating and not n_moved and not diffs:
+        diffs.append(
+            "no truncating cutoff produced a drift row, so the measurement "
+            "this issue exists to produce went unchecked"
+        )
+
+    absent = drift[drift["source"] == "absent"]
+    note = (
+        f"{len(refit)} refit + {len(absent)} absent (cutoff, era) cell(s); "
+        f"{n_moved} truncating cutoff(s) moved, {len(degenerate)} degenerate "
+        f"cutoff(s) did not"
+    )
+    return diffs, note
+
+
 def validate_cutoff_pcps(output_dir):
     """The date-cutoff PCP families reconcile with their roster, in both directions.
 
@@ -1670,6 +1890,7 @@ def validate_cutoff_pcps(output_dir):
     n_byte_equal = 0
     n_filter_confirmed = 0
     n_counts_checked = 0
+    n_counts_expected = 0
     n_counts_byte_equal = 0
     for cutoff in degenerate:
         subdir = f"upto_{cutoff}"
@@ -1690,7 +1911,7 @@ def validate_cutoff_pcps(output_dir):
         # founder table from that plus the reference clade -- so they stay
         # byte-identical however many samples a cutoff removes. Requiring them
         # to differ when the filter bites would fail a correct run.
-        for full_rel, cut_rel, sample_dependent in (
+        pairs = (
             (
                 "mutation_counts/aggregated.csv",
                 f"mutation_counts/{subdir}/aggregated.csv",
@@ -1704,7 +1925,42 @@ def validate_cutoff_pcps(output_dir):
                 f"glm/{subdir}/clade_founder_annotated.csv",
                 False,
             ),
-        ):
+            # The neutral model refit (#165). Byte-equality here is the whole
+            # claim that a cutoff fits the *same* model on the *same* rows when
+            # the cutoff excludes nothing -- which is in turn what makes a
+            # difference at a truncating cutoff attributable to the corpus
+            # rather than to the wiring. It also subsumes the numeric check:
+            # byte-equal rates tables give pearson_r exactly 1.0 and zero fold
+            # change in neutral_model_drift.csv, asserted below.
+            ("glm/curated_counts.csv", f"glm/{subdir}/curated_counts.csv", True),
+            ("glm/master_table.csv", f"glm/{subdir}/master_table.csv", True),
+            ("rates_table.csv", f"{subdir}/rates_table.csv", True),
+            # Counts-based fitness (#167), the last chain to be keyed by
+            # cutoff. Three files rather than one because they are the three
+            # places the chain could silently stay on the full tree: the
+            # estimate itself, the nucleotide aggregate, and the amino-acid
+            # aggregate, which reaches the clade fan-out through a different
+            # helper branch. All sample-dependent -- a dropped sample moves the
+            # observed counts, hence the expectation's ``evol_time``
+            # normalization, hence every fitness value below it.
+            (
+                "fitness/expected_counts_by_clade.csv",
+                f"fitness/{subdir}/expected_counts_by_clade.csv",
+                True,
+            ),
+            (
+                "fitness/ntmut_fitness_aggregated.csv",
+                f"fitness/{subdir}/ntmut_fitness_aggregated.csv",
+                True,
+            ),
+            (
+                "aamut_fitness/all_aamut_fitness.csv",
+                f"aamut_fitness/{subdir}/all_aamut_fitness.csv",
+                True,
+            ),
+        )
+        n_counts_expected += len(pairs)
+        for full_rel, cut_rel, sample_dependent in pairs:
             full = os.path.join(output_dir, full_rel)
             cut = os.path.join(output_dir, cut_rel)
             if not (os.path.isfile(full) and os.path.isfile(cut)):
@@ -1771,19 +2027,26 @@ def validate_cutoff_pcps(output_dir):
                 else:
                     n_filter_confirmed += 1
 
-    # A degenerate cutoff whose counting outputs were all absent would make the
-    # block above compare nothing and report nothing, which is the vacuity the
-    # byte-equality check exists to rule out.
-    if degenerate and n_counts_checked == 0:
+    # The loop above ``continue``s on a missing file, so an output the run never
+    # built is indistinguishable from one that matched. Counting only the
+    # all-absent case (``n_counts_checked == 0``) could not fire while any one
+    # pair was present, which meant a forgotten ``cutoff_targets()`` entry would
+    # leave its rows unasserted and the run green -- precisely the failure mode
+    # #167 introduced three new pairs into. Require every pair instead.
+    if n_counts_checked != n_counts_expected:
+        missing = n_counts_expected - n_counts_checked
         diffs.append(
-            f"{len(degenerate)} degenerate cutoff arm(s) but none of the "
-            f"per-cutoff counting outputs (mutation_counts/, counts_all.csv, "
-            f"glm/) was present to compare, so the counting half of the cutoff "
-            f"machinery went unchecked"
+            f"{missing} of {n_counts_expected} per-cutoff counting/fitness "
+            f"output pair(s) over {len(degenerate)} degenerate cutoff arm(s) "
+            f"had no file to compare, so those rows went unchecked rather than "
+            f"passing -- a target missing from cutoff_targets() looks exactly "
+            f"like this"
         )
 
     # Truncating arms must actually shrink something, or the after-the-cutoff
     # check above ran over sets identical to the full tree's.
+    n_curated_compared = 0
+    n_fitness_compared = 0
     for cutoff in truncating:
         arm = summary[summary["cutoff"].astype(str) == cutoff]
         lost_to_date = (
@@ -1795,6 +2058,65 @@ def validate_cutoff_pcps(output_dir):
                 f"{cutoff} is classed as truncating but no clade lost a sample "
                 f"to the cutoff date itself"
             )
+
+        # The GLM's training set must shrink with the corpus (#165). This is a
+        # separate loop from the byte-comparison above on purpose: that one
+        # runs over ``degenerate``, and its ``elif identical`` converse fires
+        # only on a degenerate cutoff that dropped predicted-late samples --
+        # never on a truncating one. Without this, a ``curate_counts`` still
+        # pinned to the full tree's annotated counts would leave every
+        # per-cutoff "refit" training on the full corpus, and nothing above
+        # would notice.
+        subdir = f"upto_{cutoff}"
+        full_curated = os.path.join(output_dir, "glm/curated_counts.csv")
+        cut_curated = os.path.join(output_dir, f"glm/{subdir}/curated_counts.csv")
+        if os.path.isfile(full_curated) and os.path.isfile(cut_curated):
+            n_curated_compared += 1
+            n_full = _actual_count_total(full_curated)
+            n_cut = _actual_count_total(cut_curated)
+            if n_cut >= n_full:
+                diffs.append(
+                    f"{cutoff} truncates the corpus, so its GLM training set "
+                    f"glm/{subdir}/curated_counts.csv must carry fewer observed "
+                    f"mutations than the full tree's ({n_cut} vs {n_full}) -- "
+                    f"the refit is reading the full tree's counts"
+                )
+
+        # The same statement one chain further down (#167). Two checks, because
+        # the fitness estimate has two inputs and either could still be pinned
+        # to the full tree: the file must *differ*, and its observed counts must
+        # *shrink*.
+        #
+        # Deliberately not "expected counts are strictly smaller". The
+        # expectation is ``T x rate`` with ``T = N_mut / (gen_comp @ rate)`` per
+        # clade, and a cutoff's refitted rates move up as well as down -- by as
+        # much as 2^3.96 at the earliest public-tree rungs -- so individual
+        # expectations can legitimately rise even as the corpus shrinks. Only
+        # ``actual_count``, which is the observed grid itself, is monotone.
+        full_exp = os.path.join(output_dir, "fitness/expected_counts_by_clade.csv")
+        cut_exp = os.path.join(
+            output_dir, f"fitness/{subdir}/expected_counts_by_clade.csv"
+        )
+        if os.path.isfile(full_exp) and os.path.isfile(cut_exp):
+            n_fitness_compared += 1
+            with open(full_exp, "rb") as a, open(cut_exp, "rb") as b:
+                if a.read() == b.read():
+                    diffs.append(
+                        f"{cutoff} truncates the corpus, yet "
+                        f"fitness/{subdir}/expected_counts_by_clade.csv "
+                        f"byte-equals the full tree's -- the fitness chain is "
+                        f"still reading the full tree"
+                    )
+            a_cut = _actual_count_total(cut_exp)
+            a_full = _actual_count_total(full_exp)
+            if a_cut >= a_full:
+                diffs.append(
+                    f"{cutoff} truncates the corpus, so "
+                    f"fitness/{subdir}/expected_counts_by_clade.csv must carry "
+                    f"fewer observed mutations than the full tree's "
+                    f"({a_cut} vs {a_full}) -- the expectation was refitted but "
+                    f"applied to the full tree's counts"
+                )
 
     if not truncating:
         note = (
@@ -1822,7 +2144,34 @@ def validate_cutoff_pcps(output_dir):
                 if n_filter_confirmed
                 else ""
             )
+            + f"; {n_curated_compared} GLM training set(s) compared for size"
+            + f"; {n_fitness_compared} fitness estimate(s) compared"
         )
+
+    # The truncating arm needs the same completeness guard as the degenerate one
+    # above, and needs it more: on the shipped test config the only truncating
+    # cutoff is also the only POOLED one, so without this the pooled serving
+    # path has no output-level assertion at all.
+    if truncating and (
+        n_curated_compared != len(truncating) or n_fitness_compared != len(truncating)
+    ):
+        diffs.append(
+            f"over {len(truncating)} truncating cutoff(s), {n_curated_compared} "
+            f"GLM training set(s) and {n_fitness_compared} fitness estimate(s) "
+            f"had a file to compare; both must equal {len(truncating)} or those "
+            f"rows went unchecked rather than passing"
+        )
+
+    # The neutral-model half of the same deliverable (#165), folded in here
+    # rather than registered separately because it needs this function's
+    # degenerate/truncating split and re-deriving that split would be a second
+    # place for the two to disagree.
+    drift_diffs, drift_note = validate_neutral_model_drift(
+        output_dir, degenerate, truncating
+    )
+    diffs.extend(drift_diffs)
+    if drift_note:
+        note = f"{note}; {drift_note}"
     return diffs, note
 
 
@@ -2938,6 +3287,7 @@ def main():
     glm_syn_diffs, glm_syn_summary = validate_glm_synonymous_training(output_dir)
     codon_bg_diffs, codon_bg_summary = validate_founder_codon_background(output_dir)
     era_diffs, era_summary = validate_era_rate_tables(output_dir)
+    serving_diffs, serving_summary = validate_serving_model(output_dir)
     censor_diffs, censor_summary = validate_censor_table(output_dir)
     nt_mask_diffs, nt_mask_summary = validate_masked_nt_sites(output_dir)
     superset_diffs, superset_summary = validate_nt_filter_superset(output_dir)
@@ -2948,6 +3298,7 @@ def main():
     differences += (
         site_mask_diffs + mut_mask_diffs + reversion_diffs + global_mask_diffs
         + orf1ab_diffs + orf1b_diffs + glm_syn_diffs + codon_bg_diffs + era_diffs
+        + serving_diffs
         + censor_diffs + nt_mask_diffs + superset_diffs + gzip_diffs
         + rtt_diffs + cutoff_diffs + arm_diffs
     )
@@ -2990,6 +3341,8 @@ def main():
             print(f"  - {codon_bg_summary}")
         if era_summary:
             print(f"  - Era rate tables: {era_summary}")
+        if serving_summary:
+            print(f"  - Serving model: {serving_summary}")
         if censor_summary:
             print(f"  - {censor_summary}")
         if nt_mask_summary:

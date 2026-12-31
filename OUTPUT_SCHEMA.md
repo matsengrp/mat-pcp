@@ -164,8 +164,27 @@ Supporting outputs: `mat/clades/upto_{cutoff}/{clade}_samples.txt` (the sample l
 | `upto_{cutoff}/clade_founder_nts.csv` | `clade_founder_nts.csv` |
 | `upto_{cutoff}/counts_all.csv` | `counts_all.csv` |
 | `glm/upto_{cutoff}/annotated_counts.csv`, `clade_founder_annotated.csv` | their full-tree counterparts |
+| `glm/upto_{cutoff}/curated_counts.csv`, `curated_counts_{era}.csv` | their full-tree counterparts |
+| `glm/upto_{cutoff}/master_table.csv`, `master_table_{era}.csv` | their full-tree counterparts |
+| `upto_{cutoff}/rates_table.csv`, `rates_table_{era}.csv` | `rates_table.csv`, `rates_table_{era}.csv` |
+| `glm/upto_{cutoff}/era_fit_summary.csv` | `glm/era_fit_summary.csv` |
+| `fitness/upto_{cutoff}/expected_counts_by_clade.csv`, `ntmut_fitness_aggregated.csv` | their full-tree counterparts |
+| `fitness/{ntmut_counts,ntmut_fitness}/upto_{cutoff}/{clade}_*.csv` | their full-tree counterparts |
+| `aamut_fitness/upto_{cutoff}/{clade}_aamut_fitness.csv`, `all_aamut_fitness.csv` | their full-tree counterparts |
 
-The chain **stops at `annotate_counts`**. `curate_counts` and everything below it — the neutral model, the rates tables and the counts-based fitness — still read the full tree's `glm/annotated_counts.csv` at every cutoff. Closing that remaining leak is the work of #162's later issues, so a per-cutoff `glm/upto_{cutoff}/curated_counts.csv` does not exist and its absence is not a wiring fault.
+**The chain is complete as of v13** (#163, #165, #167): counts, the neutral model and counts-based fitness are all computed on the cutoff's own corpus, so nothing below `upto_{cutoff}/` rests on a sequence collected after the cutoff. `expected_counts_by_clade` reads that cutoff's `glm/upto_{cutoff}/curated_counts_{era}.csv` **and** its `glm/upto_{cutoff}/annotated_counts.csv` — the two halves of one estimate, which is why they moved together: the first is which neutral model serves each clade, the second is what it is applied to.
+
+Two things are still shared with the full tree and are documented as such below: the per-gene nucleotide masks and censor tables, and the clade founders.
+
+A cutoff refits **every era that has at least one clade at that cutoff**, however thin, and **nothing from the full tree is ever substituted**. `glm/upto_{cutoff}/era_fit_summary.csv` records each era as `refit` or `absent`. Substituting the full tree's model for a thin cell would hand a 2021 cutoff a model fitted on sequences through 2026, which is the leak the per-cutoff work exists to close, at the cutoffs where a forecasting question is most interesting.
+
+**What a thin cutoff may do instead is serve its clades from its own pooled fit (#167).** `neutral_model_era_split_from` (per-tree, nullable) names a date; a cutoff strictly before it serves *every* clade from that cutoff's clade-pooled model rather than from its per-era ones. Everything stays pre-cutoff — this trades the era covariate for estimation precision, it does not reach forward in time. On the public tree the key is `2022-06-01`.
+
+> **Read `serving_model` before using a per-era table at a cutoff.** The per-era tables are still fitted and still shipped at such a cutoff, because `glm/neutral_model_drift.csv` needs them to report how thin the fit is. Their presence therefore does **not** mean they are the model to use. `era_fit_summary.csv`'s `serving_model` column is the statement: `own_era` where an era's clades are served by that era's refit, `pooled` where they are served by the cutoff's pooled fit, empty for an era with no clades. `source` stays `refit`/`absent` and describes what was *built*; `serving_model` describes what should be *consumed*. A downstream trainer that builds per-era neutral archives from `glm/upto_{cutoff}/master_table_{era}.csv` must consult it.
+
+**`glm/neutral_model_drift.csv` discloses the thinness rather than patching it, and a consumer should read it per cutoff.** Correlation does not separate the cells — every refit is ≥ 0.98 against the full tree's same-era rates, so a correlation threshold would accept all of them. **`pearson_r` is worse than uninformative here: it ranks a thin fit above a well-estimated one.** It is computed on raw rates spanning three orders of magnitude, so the largest rates dominate it. At `2022-01-01` the badly-estimated Omicron refit reads 0.9931 while that cutoff's pooled fit — the model actually served, and the better-estimated one — reads 0.9876. In log space the order reverses and is correct (0.907 against 0.988). Rank a cutoff's fit by `n_params_over_2x` and `max_abs_fold_change`, not by `pearson_r`. Per-parameter movement does: on the public tree `2022-01-01 × omicron` moves 175 of 384 rates by more than 2× while sitting at `pearson_r` 0.993, `2021-01-01 × pooled` moves 100, and from `2022-07-01` onward no cell at any era moves a single rate that far. An analysis comparing cutoffs should expect part of any degradation at the earliest rungs to come from a less-resolved neutral model rather than from the quantity under study.
+
+**A thin era may be unfittable, and that stops the run.** `glm.predict` looks up trained weights per mutation type, so a partition that has not observed all twelve raises — being non-empty is not sufficient. `master_table.py` preflights this and names the table it could not fit.
 
 **The cutoff is inclusive.** A sample collected *on* the cutoff date is in the set — "at or before". The comparison is against the *coerced* `date` column of `mat/filtered_metadata.tsv.gz`, so a month-resolution value would be compared as the 15th; every shipped config lists `MONTH`/`YEAR` in `invalid_date_resolutions`, so in practice every retained sample is day-resolution.
 
@@ -221,6 +240,8 @@ A `frac_{unit}_{seed}_{fraction}bp` kind, which thinned an explicitly *named* un
 | `fitness/{ntmut_counts,ntmut_fitness}/{arm}/{clade}_*.csv` | their full-tree counterparts |
 | `aamut_fitness/{arm}/{clade}_aamut_fitness.csv`, `all_aamut_fitness.csv` | their full-tree counterparts |
 | `pcps/{gene}/{arm}/…` | the whole full-tree PCP family, as for `upto_{cutoff}/` above |
+
+**An arm and a cutoff never combine.** `{arm}/` and `upto_{cutoff}/` are separate optional segments of the same paths, and `path_clades` raises on a path carrying both: the two rosters are resolved by different checkpoints, so there is no defined roster for the combination.
 
 **Only the unit is thinned; only the unit has arm-local per-clade files.** A non-unit clade was never subsampled, so its per-clade counts and PCPs are read **straight from the full tree's files** rather than recomputed or copied into the arm directory. An arm therefore re-*aggregates* every clade — `build_count_table` needs the whole grid — while re-*counting* only its unit, which is both the correctness guarantee (non-unit rows are bit-identical by construction) and most of the cost saving. A non-unit clade's sample list appearing under `mat/clades/{arm}/` means a fan-out thinned a clade the config never named.
 
@@ -439,6 +460,15 @@ Estimated neutral mutation rates by sequence context and RNA structure, derived 
 
 **Notes:**
 - These rates are used to compute expected mutation counts for fitness estimation.
+- **Strictly positive, and offset from SARS2-mut-fitness-v2 by a constant**
+  ([#166](https://github.com/matsengrp/mat-pcp/issues/166)). The GLM fits
+  `log(count + 0.5)`; mat-pcp keeps the fitted `E[count] + 0.5` as the rate
+  where the reference subtracts the 0.5 back off and so emits a negative rate
+  wherever it predicts a raw count below it. Both are rescaled by
+  `n_training_rows / total_mutations`, so the difference is
+  `0.5 * n_training_rows / total_mutations`, constant within a table and
+  differing between tables. Rank order and Pearson correlation are unaffected;
+  per-parameter fold changes between two tables are not.
 - The `unpaired` column reflects RNA secondary structure from Lan et al. 2022.
 - **384 rows, not 512.** `get_rates_table.py` drops the `nt_site_before_boundary
   == True` half of the grid, so consumers re-derive the boundary side per gene.
@@ -464,8 +494,8 @@ here for the first time in v10 — it shipped from v1 with no schema entry.
 | `unpaired` | int | 1 if the site is in an unpaired (single-stranded) RNA region. |
 | `nt_site_boundary` | int | The configured light-switch boundary for this `mut_type`; 0 for the eight types that have none. |
 | `nt_site_before_boundary` | boolean | Which side of the boundary this row serves. The boundary site itself belongs to the **before** bucket (`site <= boundary`, `modules/lightswitch.py`). |
-| `rate` | float | Estimated neutral mutation rate for this condition. |
-| `expected_count` | float | Predicted count for the training population. |
+| `rate` | float | Estimated neutral mutation rate for this condition. Strictly positive; carries the same constant offset as `rates_table.csv` (see its notes). |
+| `expected_count` | float | Predicted count for the training population, `exp(Xw) - 0.5`. **Can be non-positive**: this is the un-rescaled reference quantity, not what [#166](https://github.com/matsengrp/mat-pcp/issues/166) made strictly positive. 69 of 15,872 rows across 13 of 31 tables on `public_2026-08-06_v13`. It is `rate` that is strictly positive, and `rate` is what consumers read. |
 | `residual` | float | Empirical-Bayes-shrunk residual variance for this condition. |
 
 **Row arithmetic:** 4 boundary types (`AT`, `CG`, `GC`, `CT`) × 16 motifs × 2
@@ -494,8 +524,12 @@ Which eras this tree's run fitted, and which it skipped.
 | `fitted` | boolean | Whether a rate table was produced for this era. |
 | `n_clades` | int | Clades in this era on this tree. |
 | `clades` | string | `;`-joined clade labels, in Nextstrain order. |
+| `source` | string | `refit` or `absent` (v13+). Where this era's model was **built** from. |
+| `serving_model` | string | `own_era`, `pooled`, or empty for an era with no clades (v13+). Which model this era's clades are **served** by. A cutoff before `neutral_model_era_split_from` reads `pooled`; the full tree and later cutoffs read `own_era`. **Read this, not the presence of a per-era table**: the per-era tables are still built at a pooled cutoff, because `neutral_model_drift.csv` measures them. |
 | `master_table` | string | Relative path to the era's master table, or empty if skipped. |
 | `rates_table` | string | Relative path to the era's rates table, or empty if skipped. |
+
+A per-cutoff copy lives at `glm/upto_{cutoff}/era_fit_summary.csv` (v13+), recording the same thing for that cutoff's own refit; its two path columns are relative to the tree root and carry the cutoff directory. `source` restates `fitted` exactly and takes only `refit` or `absent`: nothing is ever substituted, so no third value exists. What a cell is *served* by is `serving_model`, a separate column.
 
 **Why this file exists.** An era with no clades on a tree is skipped — the GLM
 cannot fit an empty partition, and single-era trees are normal (the test config's
@@ -860,5 +894,5 @@ One row per `(window_start, ID)`, where `ID` is the amino-acid mutation identity
 | `mut_aa` | string | Mutant amino acid (`*` = stop). |
 | `synonymous` | bool | `wt_aa == mut_aa`. |
 | `actual_count` | float | Observed count summed over the window's subtrees. |
-| `expected_count` | float | GLM-predicted count, `rate × subtree_mut_count` summed over subtrees (can be slightly negative for sparse contexts). |
-| `delta_fitness_ratio` | float | `log((actual_count + p) / (expected_count + p))`, natural log, pseudocount `p = fitness_pseudocount`. Synonymous mutations center near 0. `NaN` in the rare case `expected_count + p ≤ 0` (a very negative sparse-context rate), matching the clade-path `aamut_fitness` `delta_fitness_ratio`. |
+| `expected_count` | float | GLM-predicted count, `rate × subtree_mut_count` summed over subtrees. Strictly positive since [#166](https://github.com/matsengrp/mat-pcp/issues/166). |
+| `delta_fitness_ratio` | float | `log((actual_count + p) / (expected_count + p))`, natural log, pseudocount `p = fitness_pseudocount`. Synonymous mutations center near 0. |

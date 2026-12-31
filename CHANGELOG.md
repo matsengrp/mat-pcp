@@ -18,21 +18,20 @@ This file tracks changes to the mat-pcp pipeline outputs and schema that affect 
 
 ## Versions
 
-### v13 (in progress)
+### v13
 
-**The reason for the bump is that mutation counts are now recomputed per date
-cutoff ([#163](https://github.com/matsengrp/mat-pcp/issues/163)), the first of
-three issues under EPIC [#162](https://github.com/matsengrp/mat-pcp/issues/162).**
-Until v12 a date cutoff truncated only the PCP corpus: counts, the neutral model
-and counts-based fitness were computed once on the full tree and reused at every
-cutoff, so a model trained at *T* was scored against quantities derived from
-sequences collected after *T*.
-
-This section is **not complete**. The neutral model (i2) and counts-based fitness
-(i3) are still computed once on the full tree. The git tag and the final
-schema sweep land when i3 does, following
-[#138](https://github.com/matsengrp/mat-pcp/issues/138); until then a v13 output
-tree carries per-cutoff counts and full-tree everything-below.
+**The reason for the bump is that a date cutoff is now a self-contained
+training world: mutation counts, the neutral model and counts-based fitness are
+all recomputed on that cutoff's own corpus.** This is EPIC
+[#162](https://github.com/matsengrp/mat-pcp/issues/162), landed as
+[#163](https://github.com/matsengrp/mat-pcp/issues/163),
+[#165](https://github.com/matsengrp/mat-pcp/issues/165),
+[#166](https://github.com/matsengrp/mat-pcp/issues/166) and
+[#167](https://github.com/matsengrp/mat-pcp/issues/167). Until v12 a date cutoff
+truncated only the PCP corpus: counts, the neutral model and counts-based
+fitness were computed once on the full tree and reused at every cutoff, so a
+model trained at *T* was scored against quantities derived from sequences
+collected after *T*.
 
 #### Mutation counts per date cutoff (#163)
 
@@ -55,6 +54,179 @@ roster. `annotate_counts` takes `ref_codon`/`ref_motif` from that clade's
 founder row, so such a cutoff cannot be annotated. No production cutoff is
 affected -- 19A carries 11,271 samples at the public tree's earliest rung,
 2021-01-01.
+
+#### Neutral model per date cutoff (#165)
+
+The GLM chain from `curate_counts` to `get_rates_table`, and its `_era` twins,
+now carry the same optional `upto_{cutoff}/` segment: a cutoff refits the
+neutral model on its own corpus instead of reading one fitted on the full tree.
+New per-cutoff outputs are `glm/upto_{cutoff}/curated_counts*.csv`,
+`glm/upto_{cutoff}/master_table*.csv`, `upto_{cutoff}/rates_table*.csv` and
+`glm/upto_{cutoff}/era_fit_summary.csv`.
+
+**Subsampling arms are unchanged.** The pin that kept `curate_counts` off
+`{arm_dir}` moved rather than disappearing: an arm thins a corpus collected
+before the same date and still reads the full tree's model, while a cutoff is
+defined by not having seen later sequences and must refit.
+
+**Every era present at a cutoff is refit, however thin, and nothing is
+substituted.** `glm/upto_{cutoff}/era_fit_summary.csv` gains a `source` column
+(`refit` or `absent`), and the new `glm/neutral_model_drift.csv` reports, per
+(cutoff, era), the correlation against the full tree's same-era rates, the worst
+per-parameter log2 fold change and the cell attaining it, how many of the 384
+rates move by more than 2x.
+
+**A thin era can be unfittable.** `glm.predict` looks up trained weights per
+mutation type, so a partition that has not observed all twelve raises -- being
+non-empty is not sufficient, which contradicts what #165 assumed. Before this
+change every fit was on a full tree, where all twelve always appear, so the case
+could not be reached. `master_table.py` now preflights it and names the table it
+could not fit.
+
+#### A rule's `params` may not resolve a checkpoint that is not its input
+
+Snakemake evaluates `input` while it builds the DAG but `params` when it
+*submits* a job. An input function may resolve a checkpoint freely -- Snakemake
+defers the job and re-plans once the checkpoint lands -- but a params function
+that resolves one raises `WorkflowError: Rule parameter depends on checkpoint
+but checkpoint output is not defined as input file for the rule` whenever that
+checkpoint is still queued.
+
+Four rules did this: `era_fit_summary` and `neutral_model_drift` (added here),
+and `subsample_correlations` (#151) and `censor_table` (#144), which carried the
+same defect latent. Each now declares the roster it reads via
+`roster_checkpoint_inputs`.
+
+The failure needs the checkpoint to be *mid-execution* when the dependent job
+becomes ready, so it is invisible on a tree whose checkpoints are up to date and
+whose checkpoint finishes instantly -- the whole CI fixture. On
+`public_2026-08-06` the same checkpoint ran for 25 minutes and the run died at
+849 of 6,795 jobs. `tests/test_checkpoint_params_guard.py` now checks the
+property statically, which also covers rules not yet written.
+
+#### Neutral rates are strictly positive (#166)
+
+**`rate` changes definition, and with it every counts-based fitness value.**
+The GLM fits `log(count + 0.5)` and the pipeline inverted that transform
+pointwise as `exp(Xw) - 0.5`, which is negative at every condition whose
+predicted raw count falls below the offset. A rate here is linear, so a
+negative one is meaningless: it propagates into a negative expected count, and
+the DASM whichmut loss takes its log and gets `NaN`, which makes the trainer
+discard the whole training window. Measured over 1,594,774 spike PCPs, 0.0892%
+contain a substitution in such a context -- 36.7% of batches at size 512,
+against the trainer's 1% skip ceiling.
+
+`rate` is now the fitted `exp(Xw)` itself, rescaled as before. It is strictly
+positive by construction, with no free parameter, and
+`Rates.populate_rates` asserts it, covering `master_table*.csv`,
+`rates_table*.csv` and the sliding-window path at once. The public tree's v13
+run carried 69 non-positive cells across 13 of its 31 master tables; the CI test
+config carried 35 of 384 on its full tree and 36 on its truncating cutoff. Both
+are now 0.
+
+**The sliding-window fitness trajectory moves too**, and by more than its rate
+tables do. `windows/fitness_trajectory.csv` normalizes by a per-window
+`T = observed synonymous / summed synonymous rate`, which divides out a
+multiplicative rate factor but not an additive one, so shifting the rate's zero
+point shifts every expected count that is not synonymous-calibrated.
+`WINDOW_FITNESS_SENTINELS["expected_sum"]` is re-baselined from 5929.9540 to
+8513.2937 for that reason; the other three sentinels are unchanged, which is
+the signature of a scale change rather than a structural one. That 44% is a
+property of the CI fixture, where `tot_mut` is small enough that the offset is
+100% of a median rate and 244 of 512 contexts were non-positive before this
+change. On `public_2026-08-06_v13` the offset is 1.9% of a median rate, no
+full-tree context is non-positive, and total rate mass moves 0.3%.
+
+**This is a deliberate divergence from SARS2-mut-fitness-v2**, which keeps the
+subtraction. mat-pcp's rate exceeds the reference's by
+`0.5 * n_training_rows / total_mutations`, constant within a table and differing
+between tables; `tests/test_glm_reference_equivalence.py` subtracts the offset
+explicitly and still pins the rest exactly, and `Rates.rate_offset` exposes it.
+
+**Counts-based fitness moves and is not byte-identical to v12's.** The
+evolutionary-opportunity normalizer `T = N_mut / (gen_comp @ rate)` makes
+expected counts invariant to *scaling* `rate` but not to shifting it, so
+`expected_count = T * rate` changes by
+`[a/(a - 0.5)] * [(D - G/2)/D]` -- a factor that is near 1 wherever the fit saw
+real counts and large only where it predicted under a count or two. The total
+expected count is conserved exactly (`sum(g * e) = N_mut` before and after), so
+this is a redistribution toward rare contexts, which get larger expected counts
+and hence lower `delta_fitness_ratio`. Measured by rerunning
+`expected_counts_by_clade.py` on the public v12 tree's own inputs, over all
+5,023,704 rows: median absolute change in `delta_fitness_ratio` 0.0037, p99
+0.1399, maximum 0.5536, and the total expected count moves 0.096%. The 16,471
+negative expected counts (0.33% of rows) are gone.
+`aamutfit.ratio_fitness` keeps its pseudocount unchanged.
+
+`pearson_r` and `spearman_r` are unaffected -- adding a constant changes
+neither -- but per-parameter fold changes between two tables carry a
+smoothing-dependent offset that is larger the thinner the fit.
+
+#### Counts-based fitness per date cutoff (#167)
+
+The last chain to be keyed by cutoff. `expected_counts_by_clade`,
+`ntmut_counts_by_clade`, `ntmut_fitness_by_clade`, `aamut_fitness_by_clade` and
+their two aggregates now carry the optional `upto_{cutoff}/` segment, so a
+cutoff's fitness estimates rest on that cutoff's observed counts and that
+cutoff's neutral model. New per-cutoff outputs are
+`fitness/upto_{cutoff}/expected_counts_by_clade.csv` and
+`ntmut_fitness_aggregated.csv`,
+`fitness/{ntmut_counts,ntmut_fitness}/upto_{cutoff}/{clade}_*.csv`, and
+`aamut_fitness/upto_{cutoff}/{clade}_aamut_fitness.csv` and
+`all_aamut_fitness.csv`.
+
+**Both of `expected_counts_by_clade`'s inputs moved, and they had to move
+together.** They are the two halves of one estimate: the per-era curated tables
+are *which neutral model* serves each clade, and `annotated_counts.csv` is *what
+it is applied to*. Keying only the first would have left every cutoff's fitness
+resting on the full tree's observed counts, and would not have run at all --
+`eras_present` is cutoff-aware, so a cutoff with no Omicron clades supplies no
+Omicron model while the full tree's grid still carries Omicron clades.
+
+**Nothing from the full tree is ever substituted**, at any cutoff. Substituting
+the full tree's model for a thin cell would hand a 2021 cutoff a model fitted on
+sequences through 2026, which is the leak this EPIC exists to close.
+
+**New config key `neutral_model_era_split_from`** (per-tree, nullable; `null`
+reproduces the previous behaviour). A cutoff strictly before this date serves
+*every* clade from that cutoff's own **pooled** fit rather than from its per-era
+fits. Everything stays pre-cutoff: this trades the era covariate for estimation
+precision, it does not reach forward in time. The production config sets
+`2022-06-01`, measured: across the whole public tree the two era models differ by
+a median factor of 0.97 with 12 of 384 rates beyond 2x, while the Omicron model
+refitted at `2022-01-01` on 71,250 curated mutations differs from the full tree's
+Omicron model at **175** of 384 rates, with a dynamic range of 42x against the
+full tree's 1860x. The split's own signal is an order of magnitude smaller than
+the noise it introduces there; that cutoff's pooled fit has 2,581,275 mutations
+and lands within 10 of 384. On the shipped ladder the key changes exactly one
+cutoff: at `2021-01-01` and `2021-07-01` every clade is pre-Omicron so pooled and
+per-era are the same table, and from `2022-07-01` on the Omicron refit is sound.
+
+**`glm/{cut_dir}era_fit_summary.csv` gains a `serving_model` column** —
+`own_era`, `pooled`, or empty for an era with no clades. The per-era tables are
+still fitted and shipped at a pooled cutoff (`neutral_model_drift.csv` needs
+them), so their presence does not mean they are the model to use. `source` stays
+`refit`/`absent` and says what was *built*; `serving_model` says what should be
+*consumed*. **A downstream trainer that builds per-era neutral archives from
+`glm/upto_{cutoff}/master_table_{era}.csv` must consult it.** Two readings of it matter to a consumer: **correlation does
+not separate the cells** -- every refit is >= 0.98 against the full tree, so a
+correlation threshold would accept everything -- while **per-parameter movement
+does**. On the public tree `2022-01-01 x omicron` moves 175 of 384 parameters by
+more than 2x at `pearson_r` 0.993, `2021-01-01 x pooled` moves 100, and from
+`2022-07-01` on no cell moves a single parameter that far. Part of any
+forecasting degradation measured at the earliest rungs is therefore a
+less-resolved neutral model rather than shifting fitness effects alone.
+
+**Subsampling arms are unchanged, byte-for-byte.** An arm's
+`expected_counts_by_clade` still reads the unprefixed `glm/curated_counts_{era}.csv`
+and the arm's own `glm/{arm}/annotated_counts.csv`; `cut_dir_of` returns `""` on
+every arm path. Verified by md5 over all 42 fitness outputs of the test tree
+before and after the change.
+
+**Known and not fixed**: [#161](https://github.com/matsengrp/mat-pcp/issues/161)
+(a tree-masked founder nucleotide zeroing a codon's counts while leaving its
+expectation) is now replicated at every cutoff, since each cutoff runs the same
+chain.
 
 ### v12
 

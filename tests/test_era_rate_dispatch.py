@@ -792,6 +792,129 @@ def check_real_expected_counts_script_dispatches_two_eras():
                 sys.modules["snakemake"] = saved
 
 
+def _run_script(stub):
+    """Run the shipped ``expected_counts_by_clade.py`` under a stub snakemake."""
+    saved = sys.modules.get("snakemake")
+    sys.modules["snakemake"] = stub
+    try:
+        runpy.run_path(
+            str(SCRIPTS / "expected_counts_by_clade.py"),
+            init_globals={"snakemake": stub},
+            run_name="__main__",
+        )
+    finally:
+        if saved is None:
+            sys.modules.pop("snakemake", None)
+        else:
+            sys.modules["snakemake"] = saved
+
+
+def check_real_expected_counts_script_serves_pooled():
+    """A ``curated_pooled`` input serves every clade from one model (#167).
+
+    **This is the only two-era coverage of the pooled-serving path.** A cutoff
+    before ``neutral_model_era_split_from`` is served by its clade-pooled fit
+    rather than by its per-era ones, because at an early cutoff an era's own
+    refit is too thin to be worth the split. Every shipped config reaches that
+    path only on a single-era tree -- ``config_test_data.yaml``'s three clades
+    are all pre-Omicron, so its pooled and pre-Omicron tables are byte-identical
+    and a pipeline run cannot tell the two dispatches apart. Without this check
+    the feature's whole point, that *both* eras' clades are served by one model,
+    is untested.
+
+    The assertion is the exact inverse of the two-era check above, which is what
+    makes it non-vacuous. There, training sets differing in G->T by
+    ``GT_ERA_FACTOR`` must produce a pre/Omicron ratio near that factor, and a
+    ratio near 1.0 means "one era's table served every clade" -- the failure.
+    Here that same ratio near 1.0 is the *requirement*: one table did serve
+    every clade. So a regression that quietly fell back to per-era dispatch
+    fails here, and one that quietly pooled everything fails there.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+
+        # The pooled frame is one table, so there is no second G->T scale for a
+        # per-era dispatch to find. Any era difference in the output would have
+        # to be invented by the script.
+        frame = synthetic_training_frame(gt_scale=GT_ERA_FACTOR, seed=41)
+        frame["synonymous"] = True
+        frame["noncoding"] = False
+        frame["gene"] = "S"
+        pooled_path = tmp / "curated_counts.csv"
+        frame.to_csv(pooled_path, index=False)
+
+        counts = synthetic_count_frame(MIXED_CLADES)
+        counts_path = tmp / "annotated_counts.csv"
+        counts.to_csv(counts_path, index=False)
+        out = tmp / "expected_counts_by_clade.csv"
+
+        _run_script(
+            _StubSnakemake(
+                inputs={
+                    "counts": str(counts_path),
+                    "curated_pooled": str(pooled_path),
+                },
+                outputs={"csv": str(out)},
+                params={"lightswitch_boundaries": BOUNDARIES},
+                log_path=tmp / "pooled.log",
+            )
+        )
+
+        result = pd.read_csv(out)
+        if result["expected_count"].isna().any():
+            raise AssertionError(
+                "the pooled dispatch left null expected_count values, so some "
+                "clade was routed to a model that does not exist -- the whole "
+                "point of pooling is that every clade reaches the one table"
+            )
+        served = set(result["clade"].unique())
+        if served != set(MIXED_CLADES):
+            raise AssertionError(
+                f"the pooled dispatch served {sorted(served)}, expected every "
+                f"clade of {sorted(MIXED_CLADES)}"
+            )
+
+        def ratio(clade):
+            sub = result[result["clade"] == clade]
+            gt = sub.loc[sub["mut_type"] == "GT", "expected_count"].mean()
+            ag = sub.loc[sub["mut_type"] == "AG", "expected_count"].mean()
+            return gt / ag
+
+        observed = ratio(PRE_OMICRON_CLADES[0]) / ratio(OMICRON_CLADES[0])
+        if not 0.99 < observed < 1.01:
+            raise AssertionError(
+                f"the pooled dispatch gave a pre/Omicron G->T ratio of "
+                f"{observed:.4f}, expected 1.0. One model served every clade, "
+                f"so no era difference can appear in the output; a value near "
+                f"{GT_ERA_FACTOR} means the script split by era anyway."
+            )
+
+        # Supplying both dispatches must raise rather than pick one.
+        era_path = tmp / "curated_counts_omicron.csv"
+        frame.to_csv(era_path, index=False)
+        try:
+            _run_script(
+                _StubSnakemake(
+                    inputs={
+                        "counts": str(counts_path),
+                        "curated_pooled": str(pooled_path),
+                        "curated_omicron": str(era_path),
+                    },
+                    outputs={"csv": str(tmp / "both.csv")},
+                    params={"lightswitch_boundaries": BOUNDARIES},
+                    log_path=tmp / "both.log",
+                )
+            )
+        except ValueError as exc:
+            if "pooled" not in str(exc):
+                raise AssertionError(f"the raise does not name the clash: {exc}")
+        else:
+            raise AssertionError(
+                "the script accepted the pooled frame alongside a per-era one "
+                "and chose between them silently"
+            )
+
+
 CHECKS = [
     ("the pooled path is the degenerate two-era path", check_pooled_is_degenerate_two_era),
     ("nothing depends on input row order", check_no_positional_dependence),
@@ -807,6 +930,10 @@ CHECKS = [
     (
         "the real expected_counts_by_clade.py dispatches two eras",
         check_real_expected_counts_script_dispatches_two_eras,
+    ),
+    (
+        "a pooled input serves every clade from one model",
+        check_real_expected_counts_script_serves_pooled,
     ),
 ]
 
