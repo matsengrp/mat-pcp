@@ -18,6 +18,27 @@ This file tracks changes to the mat-pcp pipeline outputs and schema that affect 
 
 ## Versions
 
+### v14 (in progress)
+
+**The reason for the bump is that PCPs are extracted from one tree per
+cutoff instead of one tree per clade.** This is
+[#169](https://github.com/matsengrp/mat-pcp/issues/169). Two things follow
+from it, and neither is reachable while the corpus is assembled from 56
+per-clade extractions.
+
+A branch shared by several clades was emitted once per clade, so the corpus
+counted it more than once. On the public tree's S gene that is 5,596
+(parent, child) pairs carried on 96,773 rows. A whole-tree extraction emits
+each branch once by construction.
+
+The holdout also becomes computable. Branches are withheld by projecting a
+globally defined set into each cutoff tree by descendant leaf set (#162);
+inside a clade subtree the leaves that separate two backbone branches belong
+to *other* clades and were excluded, so the projection cannot tell them
+apart. In a whole-cutoff tree it can.
+
+Entries below are filled in as the work lands.
+
 ### v13
 
 **The reason for the bump is that a date cutoff is now a self-contained
