@@ -70,6 +70,13 @@ max_reversions_to_founder = snakemake.params.get("max_reversions_to_clade_founde
 # configured" and silently fall back to the GTF for a PCP-only gene.
 pcp_gene_cds_blocks = snakemake.params.pcp_gene_cds_blocks
 
+# ``pcp_gene_nt`` restates each gene's CDS length so the Snakefile can size
+# ``mem_mb`` at DAG time, before the GTF exists as a file. Read from the config
+# rather than a param so every rule running this script checks it without
+# threading a declaration through each one. Absent: this is not that config, so
+# skip the check rather than invent a length.
+expected_gene_nt = (snakemake.config.get("pcp_gene_nt") or {}).get(gene)
+
 # Clade founder sequence (optional, for filtering reversions to clade founder)
 clade_founder_fasta = snakemake.input.get("clade_founder_fasta", None)
 
@@ -500,6 +507,21 @@ def main():
         genome_length=len(load_reference_from_fasta(fasta_path)),
     )
     log(f"Gene {gene}: CDS blocks {cds_blocks}")
+
+    # The memory this job was scheduled with was computed from
+    # ``pcp_gene_nt[gene]``, which the Snakefile had to take on trust. Check it
+    # against the blocks actually resolved, here rather than after the MAT load
+    # so a drifted table costs seconds. A silent disagreement would mis-size
+    # every extraction of this gene, and under a ``--resources mem_mb`` budget
+    # that means running too many at once.
+    resolved_gene_nt = sum(end - start + 1 for start, end in cds_blocks)
+    if expected_gene_nt is not None and resolved_gene_nt != expected_gene_nt:
+        raise ValueError(
+            f"config 'pcp_gene_nt' says {gene} is {expected_gene_nt} nt, but "
+            f"its resolved CDS blocks {cds_blocks} total {resolved_gene_nt}. "
+            f"Update 'pcp_gene_nt' to match; it sizes this rule's mem_mb."
+        )
+    log(f"Gene {gene}: {resolved_gene_nt} nt")
 
     log(f"Max mutations: {max_nt_mutations}")
     log(f"Max reversions to ref: {max_reversions}")

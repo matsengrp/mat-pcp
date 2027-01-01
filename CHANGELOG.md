@@ -96,6 +96,30 @@ re-extracted into every clade subtree. Within-clade recurrence is preserved
 at 291,201 rows.
 
 
+#### `extract_pcps_whole` asks for memory per gene (#169, criterion 8)
+
+New config key `pcp_gene_nt`: each PCP gene's CDS length in nucleotides, summed
+over its blocks. It restates what the GTF and `pcp_gene_cds_blocks` already
+determine, because the Snakefile needs the length at DAG time to size `mem_mb`
+and the GTF is a rule output that may not exist yet. `pcp_from_tree.py`
+re-derives the length from the blocks it resolves and raises on a mismatch, so
+the two cannot drift silently, and the Snakefile requires an entry for every
+gene in `pcp_genes`.
+
+Peak memory is linear in both the tree's size and the gene's length -- the MAT
+load scales with the `.pb` and is gene-blind, the PCP frame holds two copies of
+the gene per branch. Fitting v13's 192 per-clade benchmarks gives
+`slope(gene) = 70.6 + 0.0104 * gene_nt` MB of peak per MB of `.pb`, which
+reproduces each gene's own fitted slope to within 0.5%. The declaration is that
+times 1.3, which leaves 16% above the one whole-tree point measured directly
+(S on the full tree, 90.9 GB where the model says 81.1). The full tree now asks
+~199 GB for ORF1a and ~70 GB for E, against a single gene-blind 300x that asked
+226 GB for both; worst-case concurrent footprint under the documented
+`--resources mem_mb=600000` falls from 2 lanes of everything to 2 ORF1a lanes
+at 397 GB, with 8 lanes for E.
+
+This changes scheduling, not outputs.
+
 #### One PCP table per unit; the per-clade tier is retired (#169, step 5)
 
 `extract_pcps_whole` now writes `pcps/{gene}/{cut_dir}all_pcps.csv.gz` directly

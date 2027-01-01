@@ -218,7 +218,31 @@ def _normalize_trees(cfg):
 
 
 TREES = _normalize_trees(config)
-TREE_LABELS = list(TREES)
+
+# Which of the configured trees a bare ``rule all`` builds. Defaults to all of
+# them, which is the historical behaviour; set ``build_trees`` to narrow it,
+# from the command line (``--config build_trees='["public_2026-08-06"]'``) or a
+# config file. Narrowing does not hide a tree: ``TREES`` still carries every
+# entry, so naming a path under an unlisted tree builds it as before. This
+# exists because the two production trees differ by a factor of two in size and
+# are worked on separately -- a public-only run was previously possible only by
+# naming targets by hand, which silently builds less than ``rule all`` would if
+# one is forgotten.
+_requested = config.get("build_trees")
+if _requested is None:
+    TREE_LABELS = list(TREES)
+else:
+    if isinstance(_requested, str):
+        _requested = [_requested]
+    _unknown = [label for label in _requested if label not in TREES]
+    if _unknown:
+        raise ValueError(
+            f"config 'build_trees' names {_unknown}, which are not in 'trees' "
+            f"({list(TREES)})."
+        )
+    if not _requested:
+        raise ValueError("config 'build_trees' is empty; omit it to build every tree.")
+    TREE_LABELS = [label for label in TREES if label in set(_requested)]
 
 
 def tree_cfg(label):
@@ -435,6 +459,22 @@ if _orphan_overrides:
         f"never extracted has no effect, so this is a typo rather than a "
         f"configuration -- most likely the gene was meant to be added to "
         f"'pcp_genes' too."
+    )
+
+# Each PCP gene's CDS length, which ``extract_pcps_whole`` needs to size
+# ``mem_mb``. It cannot read the GTF for this: at DAG time the GTF is a rule
+# output that may not exist yet. ``pcp_from_tree.py`` re-derives the length from
+# the blocks it resolves and raises on a mismatch, so the restatement cannot
+# drift from the GTF unnoticed. Every extracted gene needs an entry, since a
+# missing one would otherwise fall back to some default and silently mis-size
+# the largest jobs in the run.
+PCP_GENE_NT = config.get("pcp_gene_nt") or {}
+_missing_nt = sorted(set(PCP_GENES) - set(PCP_GENE_NT))
+_orphan_nt = sorted(set(PCP_GENE_NT) - set(PCP_GENES))
+if _missing_nt or _orphan_nt:
+    raise ValueError(
+        f"config 'pcp_gene_nt' must name exactly the genes in 'pcp_genes'. "
+        f"Missing: {_missing_nt}. Not extracted: {_orphan_nt}."
     )
 
 # PCP gene -> the ``aamut_fitness`` gene it is validated against, plus the codon
@@ -2083,15 +2123,38 @@ rule extract_pcps_whole:
         pcp_gene_cds_blocks=PCP_GENE_CDS_BLOCKS
     threads: get_threads("extract_pcps")
     resources:
-        # Measured for S on the public tree: 90.9 GB peak on the full tree
-        # (752 MB .pb, 121x) and 78.4 GB at ``upto_2023-01-01`` (665 MB,
-        # 118x). ORF1a is unmeasured here; the retired per-clade rule put it
-        # at 230-277x its input, which is 175-210 GB on the full tree, so one
-        # multiplier cannot serve both genes and criterion 8 wants a per-gene
-        # table. Like every other `mem_mb` here it is inert under the local
-        # executor.
+        # Peak memory is linear in the tree's size and in the gene's length:
+        # the MAT load scales with the ``.pb`` and is gene-blind, while the PCP
+        # frame holds two copies of the gene per branch. Fitting v13's 192
+        # per-clade benchmarks (up to 234 MB of ``.pb``) gives, in MB of peak
+        # per MB of ``.pb``,
+        #
+        #     slope(gene) = 70.6 + 0.0104 * gene_nt
+        #
+        # which reproduces each gene's own fitted slope to within 0.5% --
+        # E 73.0 vs 73.2, S 110.4 vs 110.8, ORF1a 208.2 vs 208.0.
+        #
+        # The 1.3 is headroom, not part of the fit. Extrapolated to the full
+        # tree's 752 MB the model puts S at 81.1 GB where this rule actually
+        # peaked at **90.9** (and 78.4 GB at ``upto_2023-01-01``, 665 MB), so
+        # the fit runs 12% light three-fold outside the range it was fitted
+        # over; 1.3 leaves 16% above the one whole-tree point we have. That
+        # makes the full tree ask ~199 GB for ORF1a and ~62 GB for E, against
+        # a single gene-blind 300x that asked 226 GB for both.
+        #
+        # This is not advisory. Snakemake enforces a resource once given a
+        # budget, and the documented production command gives one
+        # (``--resources mem_mb=600000``), so these numbers set how many
+        # extractions run at once: 3 lanes for ORF1a, 7 for E. Omitting the
+        # budget is what OOM-killed the 2026-09-03 rebuild; see CLAUDE.md.
+        # The 6000 floor is the interpreter, bte and the reference, which the
+        # fit cannot see: it was run over clade subtrees of 1 MB and up, where
+        # the proportional term already dominates, and its intercept came out
+        # near zero. Without the floor a small unit would ask for almost
+        # nothing and be scheduled without limit.
         mem_mb=lambda wildcards, input, attempt: max(
-            6000, int(300 * input.size_mb)
+            6000,
+            int(1.3 * (70.6 + 0.0104 * PCP_GENE_NT[wildcards.gene]) * input.size_mb),
         ) * attempt,
         runtime=240
     benchmark:
