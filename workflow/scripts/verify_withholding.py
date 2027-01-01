@@ -241,6 +241,14 @@ def main() -> int:
         f"{len(o_f)} of {len(c_founders)} cutoff founders resolved")
     o_marked = ancestors_or_self(c_par, o_targets)
     oracle = {i for i in range(c_n) if o_marked[i] and i != c_root}
+    # Split the oracle so a leak can be attributed.  A leaf target means the
+    # same node in both trees, so a leak on a leaf path is a defect in the
+    # rule.  A founder target does not: the cutoff tree annotates the clade at
+    # the MRCA of the members it still has, which need not be where the global
+    # founder projects, so a leak reachable only from a founder is a
+    # disagreement between two definitions of the target.
+    l_marked = ancestors_or_self(c_par, o_targets[:n_leaf_t])
+    leaf_oracle = {i for i in range(c_n) if l_marked[i] and i != c_root}
 
     # A branch the oracle cannot see is withheld because the target below it did
     # not survive the cutoff -- backbone heading toward a clade that emerges
@@ -254,6 +262,8 @@ def main() -> int:
                 g_surv[i] = 1
                 i = g_par[i]
     leaked = oracle - withheld
+    leaked_leaf = leaf_oracle - withheld
+    leaked_founder_only = leaked - leaked_leaf
     extra = withheld - oracle
     vanished_only = sum(
         1 for nd in extra if not any(g_surv[f] for f in foot_of.get(nd, ()))
@@ -268,6 +278,8 @@ def main() -> int:
     print(f"cutoff branches withheld                  : {len(withheld):,}")
     print(f"cutoff branches an oracle path reaches    : {len(oracle):,}")
     print(f"  oracle branches not withheld (must be 0): {len(leaked):,}")
+    print(f"    on a sampled-leaf path  (a real leak)  : {len(leaked_leaf):,}")
+    print(f"    reachable only from a founder          : {len(leaked_founder_only):,}")
     print(f"  withheld beyond the oracle              : {len(extra):,}")
     print(f"    leading only to a vanished target     : {vanished_only:,}")
     print("=" * 64)
