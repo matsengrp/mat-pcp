@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Validate test pipeline outputs against expected results."""
 
+import filecmp
+import glob
 import json
 import math
 import os
@@ -2175,6 +2177,115 @@ def validate_cutoff_pcps(output_dir):
     return diffs, note
 
 
+def validate_whole_unit_trees(output_dir):
+    """Each unit's whole tree holds exactly the samples its clades do (#169).
+
+    The whole tree is what makes a shared branch appear once instead of once
+    per clade, and what the withheld set is projected into. Both properties
+    rest on it being the union of the unit's own per-clade sample lists and on
+    its clade table naming roots in *its* namespace, so those are what this
+    asserts -- against the clade lists on disk rather than against a recomputed
+    date filter, since a second filter here could drift from the one the
+    pipeline ran.
+
+    The clade table is a superset of the roster, not a match: ``matUtils``
+    annotates every clade the tree carries, including ones ``max_clades`` or
+    ``clades_to_exclude`` left out (4 Nextstrain clades against a 3-clade
+    roster here, 58 against 56 on the public tree). Checking containment the
+    other way -- every roster clade has a root -- is the direction that
+    matters, because that is what a consumer looks up.
+    """
+    differences = []
+    root = os.path.join(output_dir, "mat", "whole")
+    if not os.path.isdir(root):
+        return ["mat/whole/ is missing: no whole-tree extraction ran"], ""
+
+    clade_dir = os.path.join(output_dir, "mat", "clades")
+    units = [""] + sorted(
+        d for d in os.listdir(root)
+        if d.startswith("upto_") and os.path.isdir(os.path.join(root, d))
+    )
+    checked = []
+    for unit in units:
+        sub = os.path.join(root, unit)
+        label = unit or "full tree"
+        paths = {n: os.path.join(sub, n) for n in
+                 ("samples.txt", "tree.pb", "clades.tsv")}
+        missing = [n for n, q in paths.items() if not os.path.exists(q)]
+        if missing:
+            differences.append(f"{label}: mat/whole is missing {missing}")
+            continue
+
+        with open(paths["samples.txt"]) as fh:
+            union = {l.strip() for l in fh if l.strip()}
+        src = os.path.join(clade_dir, unit)
+        lists = sorted(glob.glob(os.path.join(src, "*_samples.txt")))
+        if not lists:
+            differences.append(f"{label}: no per-clade sample lists under {src}")
+            continue
+        expected = set()
+        for q in lists:
+            with open(q) as fh:
+                expected |= {l.strip() for l in fh if l.strip()}
+        if union != expected:
+            differences.append(
+                f"{label}: mat/whole/samples.txt is not the union of its "
+                f"{len(lists)} clade lists "
+                f"({len(union - expected)} extra, {len(expected - union)} missing)"
+            )
+
+        roster = {os.path.basename(q)[: -len("_samples.txt")] for q in lists}
+        annotated = set()
+        with open(paths["clades.tsv"]) as fh:
+            header = fh.readline()
+            if not header.startswith("clade\t"):
+                differences.append(
+                    f"{label}: clades.tsv header is {header.strip()!r}, "
+                    f"expected a 'clade' first column"
+                )
+            for line in fh:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) >= 2 and parts[1]:
+                    m = re.match(r"^([0-9]{2}[A-Z])( |$)", parts[0])
+                    if m:
+                        annotated.add(m.group(1))
+        unrooted = roster - annotated
+        if unrooted:
+            differences.append(
+                f"{label}: roster clade(s) {sorted(unrooted)} have no annotated "
+                f"root in mat/whole/clades.tsv"
+            )
+        checked.append(f"{label}: {len(union)} samples over {len(roster)} clade(s)")
+
+    # A cutoff at or past the tree's last leaf must reproduce the full tree
+    # exactly, the same construction guarantee the counting chain already
+    # carries -- and it is the only check here that would catch a
+    # non-deterministic extraction.
+    degenerate = 0
+    with open(os.path.join(root, "samples.txt")) as fh:
+        full_samples = {l.strip() for l in fh if l.strip()}
+    for unit in units[1:]:
+        with open(os.path.join(root, unit, "samples.txt")) as fh:
+            same_samples = {l.strip() for l in fh if l.strip()}
+        if same_samples != full_samples:
+            continue
+        degenerate += 1
+        for name in ("tree.pb", "clades.tsv"):
+            if not filecmp.cmp(
+                os.path.join(root, name), os.path.join(root, unit, name), shallow=False
+            ):
+                differences.append(
+                    f"{unit}: holds the full tree's samples but its {name} "
+                    f"differs byte-for-byte"
+                )
+
+    summary = (
+        f"{len(checked)} unit(s) -- " + "; ".join(checked)
+        + f"; {degenerate} degenerate unit(s) byte-equal the full tree"
+    )
+    return differences, summary
+
+
 def validate_subsample_arms(output_dir):
     """The subsampling arms reconcile with their roster, in both directions.
 
@@ -3295,12 +3406,13 @@ def main():
     rtt_diffs, rtt_summary = validate_root_to_tip_cloud(output_dir)
     cutoff_diffs, cutoff_summary = validate_cutoff_pcps(output_dir)
     arm_diffs, arm_summary = validate_subsample_arms(output_dir)
+    whole_diffs, whole_summary = validate_whole_unit_trees(output_dir)
     differences += (
         site_mask_diffs + mut_mask_diffs + reversion_diffs + global_mask_diffs
         + orf1ab_diffs + orf1b_diffs + glm_syn_diffs + codon_bg_diffs + era_diffs
         + serving_diffs
         + censor_diffs + nt_mask_diffs + superset_diffs + gzip_diffs
-        + rtt_diffs + cutoff_diffs + arm_diffs
+        + rtt_diffs + cutoff_diffs + arm_diffs + whole_diffs
     )
 
     if differences:
@@ -3357,6 +3469,8 @@ def main():
             print(f"  - Date-cutoff PCPs: {cutoff_summary}")
         if arm_summary:
             print(f"  - Clade-subsampling arms: {arm_summary}")
+        if whole_summary:
+            print(f"  - Whole-unit trees: {whole_summary}")
         sys.exit(0)
 
 

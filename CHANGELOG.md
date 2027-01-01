@@ -37,7 +37,22 @@ inside a clade subtree the leaves that separate two backbone branches belong
 to *other* clades and were excluded, so the projection cannot tell them
 apart. In a whole-cutoff tree it can.
 
-Entries below are filled in as the work lands.
+#### One tree per unit (#169, step 1)
+
+New outputs `mat/whole/{arm_dir}{cut_dir}samples.txt`, `tree.pb` and
+`clades.tsv`: one subtree per unit holding every clade at once, plus the
+clade roots in that tree's own node namespace. These sit **beside** the
+per-clade subtrees rather than replacing them -- the counting chain still
+reads `mat/clades/{cut_dir}{clade}_tree.pb` -- and a cutoff at or past the
+tree's last leaf reproduces the full tree's three files byte-for-byte.
+
+`clades.tsv` comes from a second `matUtils` call against the written
+`tree.pb`, because `matUtils extract -C` ignores `-s` and would otherwise
+report the input tree's annotations in the input tree's namespace. For the
+same reason nothing downstream may re-extract: `-s -t` and `-s -o` do not
+agree on node names for one sample list.
+
+Remaining entries are filled in as the work lands.
 
 ### v13
 

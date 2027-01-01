@@ -4,6 +4,24 @@ This document describes the column schemas for the primary consumer-facing outpu
 
 For information on running the pipeline, see [README.md](README.md).
 
+## Whole-Unit Trees (v14+)
+
+### `mat/whole/{cut_dir}tree.pb`, `clades.tsv`, `samples.txt`
+
+One subtree per unit holding every clade at once, beside the per-clade subtrees rather than replacing them — the counting chain still reads `mat/clades/{cut_dir}{clade}_tree.pb`.
+
+| file | contents |
+|---|---|
+| `samples.txt` | the union of that unit's `mat/clades/{cut_dir}{clade}_samples.txt` lists, sorted and deduplicated. On the public tree the full-tree union is 8,368,919 samples against 8,371,155 in `mat/filtered_metadata.tsv.gz`, short by the 2,236 leaves of the excluded clades `21A` and `25I`. |
+| `tree.pb` | `matUtils extract -s samples.txt` from the same filtered tree `mat_clade_subset` reads |
+| `clades.tsv` | `matUtils extract -C` on **that** `tree.pb`: `clade<TAB>root_id<TAB>from_tree_root`, in that tree's own node namespace |
+
+A cutoff at or past the tree's last leaf reproduces the full tree's three files byte-for-byte, by construction rather than by two rule bodies agreeing.
+
+**Three things about `clades.tsv` a consumer has to handle.** It lists pango lineages as well as Nextstrain clades, so match `^[0-9]{2}[A-Z]` and ignore the rest. A Nextstrain clade is spelled inconsistently between extractions — `21J (Delta)` in one table, `21J` in another — so match the code and drop what follows it. And it is a superset of the roster, since `matUtils` annotates every clade the tree carries including those `clades_to_exclude` and `max_clades` left out: 58 against a 56-clade roster on the public tree.
+
+**Node names do not survive a re-extraction**, so anything keyed on them must read this exact `tree.pb`. `matUtils extract -s -t` and `matUtils extract -s -o` disagree on node names for one sample list; at `upto_2023-01-01` they write Newicks of 433,780,653 and 434,018,257 bytes. For the same reason `-C` is a second call against the written `.pb`: `-C` ignores `-s` and would otherwise report the *input* tree's annotations, in the input tree's namespace.
+
 ## Parent-Child Pairs (PCPs)
 
 ### `pcps/{gene}/all_pcps.csv.gz` and `pcps/{gene}/{clade}_pcps.csv.gz`

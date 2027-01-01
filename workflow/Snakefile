@@ -501,6 +501,14 @@ def cutoff_targets():
             targets.append(
                 os.path.join(outdir, "glm", subdir, "annotated_counts.csv")
             )
+            # That cutoff's whole tree and its clade roots, in that tree's
+            # own node namespace (#169). One tree per cutoff is what stops a
+            # shared branch being counted once per clade, and what makes the
+            # withheld set projectable; the clade table must come from this
+            # same file, since node names do not survive a re-extraction.
+            targets.append(
+                os.path.join(outdir, "mat/whole", subdir, "clades.tsv")
+            )
             # The neutral model refitted on that cutoff's corpus (#165).
             # ``era_fit_summary`` is what *builds* the per-era master and rates
             # tables -- they hang off it rather than off ``rule all``, exactly
@@ -612,6 +620,13 @@ rule all:
             os.path.join(OUTDIR, "{f}"),
             tree=TREE_LABELS,
             f=results_files,
+        ),
+        # The unit's whole tree and where each clade starts in it (#169).
+        # Naming the clade table is enough: it pulls in the subtree, which pulls
+        # in the union of the clade sample lists.
+        expand(
+            os.path.join(OUTDIR, "mat/whole/clades.tsv"),
+            tree=TREE_LABELS,
         ),
         # Per-gene PCP targets (tree x gene). The curation report pulls in each
         # gene's ``pcps/{gene}/all_pcps.csv.gz`` (and thus the per-clade PCPs and
@@ -1881,6 +1896,142 @@ rule mat_clade_subset:
         ) >> {log.stdout} 2>> {log.stderr}
 
         echo "Clade subtree created: {output.tree}" >> {log.stdout}
+        """
+
+
+rule whole_unit_samples:
+    """Every sample this unit processes, as one list.
+
+    The union of the unit's per-clade lists, not a second date filter:
+    ``select_for_cutoff`` already decided membership once, and re-deriving it
+    here would be a second copy that could drift (CLAUDE.md "the only input
+    determining"). Reading the same ``mat/clades/{arm_dir}{cut_dir}`` files
+    ``mat_clade_subset`` reads also means a clade the roster skips is absent
+    from both by construction.
+
+    On the public tree the full-tree union is 8,368,919 samples against the
+    8,371,155 in ``mat/filtered_metadata.tsv.gz``, short by exactly the 2,236
+    leaves of the excluded clades ``21A`` (2,216) and ``25I`` (20).
+    """
+    input:
+        samples=lambda wc: per_unit_clade_inputs(
+            os.path.join(OUTDIR, "mat/clades/{arm_dir}{cut_dir}{clade}_samples.txt"),
+            wc,
+        )
+    output:
+        samples=os.path.join(OUTDIR, "mat/whole/{arm_dir}{cut_dir}samples.txt")
+    resources:
+        # `sort -u` over 8.4 M short lines; the default `-S` keeps this well
+        # under a gigabyte, and the list itself is ~400 MB.
+        mem_mb=4000,
+        runtime=30
+    log:
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}whole_unit_samples.log")
+    conda:
+        "envs/default.yml"
+    shell:
+        """
+        (
+            echo "Clade lists: {input.samples}"
+            sort -u {input.samples} > {output.samples}
+            echo "Union: $(wc -l < {output.samples}) samples"
+        ) > {log} 2>&1
+        """
+
+
+rule mat_whole_subset:
+    """The unit's whole tree: one subtree holding every clade at once (#169).
+
+    Extracted from the same filtered tree as ``mat_clade_subset`` and differing
+    only in the sample list, so the two are the same operation at two
+    granularities. It exists because the per-clade subtrees cannot serve two
+    things the PCP corpus needs. A branch above a clade founder belongs to
+    every clade below it and was emitted once per clade, which on the public
+    tree's S gene is 5,596 ``(parent, child)`` pairs carried on 96,773 rows.
+    And the holdout is computed by projecting a globally defined branch set
+    into the unit's tree by descendant leaf set (#162): inside a clade subtree
+    the leaves that separate two backbone branches belong to *other* clades and
+    were excluded, so the projection cannot tell them apart.
+
+    **Everything downstream reads this file; nothing re-extracts.**
+    ``matUtils extract -s -t`` and ``matUtils extract -s -o`` do not agree on
+    node names for one sample list -- at ``upto_2023-01-01`` they write Newicks
+    of 433,780,653 and 434,018,257 bytes -- so a tree from one call and a clade
+    table from another describe different trees. Measured: 54 s at 12.1 GB for
+    ``upto_2021-01-01``'s 382,250 samples and 84 s at 15.4 GB for
+    ``upto_2023-01-01``'s 7,573,147. Peak is set by loading the input MAT, as
+    ``mat_clade_subset`` records at ``:1851``, so it is near-flat across units
+    rather than scaling with the unit.
+    """
+    input:
+        tree=get_final_tree(),
+        samples=rules.whole_unit_samples.output.samples
+    output:
+        tree=os.path.join(OUTDIR, "mat/whole/{arm_dir}{cut_dir}tree.pb")
+    threads: get_threads("mat_whole_subset")
+    resources:
+        mem_mb=20000,
+        runtime=60
+    benchmark:
+        os.path.join(OUTDIR, "benchmarks/{arm_dir}{cut_dir}mat_whole_subset.tsv")
+    log:
+        stderr=os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}mat_whole_subset.stderr"),
+        stdout=os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}mat_whole_subset.stdout")
+    conda:
+        "envs/usher.yml"
+    shell:
+        """
+        echo "Input tree: {input.tree}" > {log.stdout}
+        echo "Sample count: $(wc -l < {input.samples})" >> {log.stdout}
+
+        (
+            matUtils extract \
+                -T {threads} \
+                -i {input.tree} \
+                -s {input.samples} \
+                -o {output.tree}
+        ) >> {log.stdout} 2>> {log.stderr}
+
+        echo "Whole subtree created: {output.tree}" >> {log.stdout}
+        """
+
+
+rule mat_whole_clades:
+    """Where each clade starts in *this* tree's node namespace (#169).
+
+    The MAT carries its own clade annotations and ``matUtils extract -C`` emits
+    ``clade<TAB>root_node_id``; nothing needs to be inferred. Two things make
+    this a rule of its own rather than a flag on the one above. ``-C`` **ignores
+    ``-s``**: asked for a pruned tree and a clade table in one call it writes
+    the *input* tree's annotations, byte-identical to the global table and in
+    the global namespace. And the names must come from the same file the PCPs
+    do, which is why this reads ``mat_whole_subset``'s output rather than
+    re-extracting.
+
+    The table also lists pango lineages, and a Nextstrain clade is spelled
+    inconsistently between extractions -- ``21J (Delta)`` in one, ``21J`` in
+    another -- so a consumer matches the code and drops what follows it. On
+    ``filtered_tree_raw.pb`` that is 58 Nextstrain clades in 30 s at 8.5 GB:
+    the 56-clade roster plus the excluded ``21A`` and ``25I``, with no roster
+    clade missing.
+    """
+    input:
+        tree=rules.mat_whole_subset.output.tree
+    output:
+        clades=os.path.join(OUTDIR, "mat/whole/{arm_dir}{cut_dir}clades.tsv")
+    resources:
+        mem_mb=20000,
+        runtime=30
+    log:
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}mat_whole_clades.log")
+    conda:
+        "envs/usher.yml"
+    shell:
+        """
+        (
+            matUtils extract -i {input.tree} -C {output.clades}
+            echo "Annotated roots: $(wc -l < {output.clades})"
+        ) > {log} 2>&1
         """
 
 
