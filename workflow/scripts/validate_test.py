@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate test pipeline outputs against expected results."""
 
+import collections
 import filecmp
 import glob
 import json
@@ -2177,6 +2178,109 @@ def validate_cutoff_pcps(output_dir):
     return diffs, note
 
 
+def validate_whole_pcps(output_dir):
+    """The whole-tree PCP table against the per-clade aggregate (#169, step 2).
+
+    Two assertions. ``child_name`` is unique within a unit's table -- that is
+    branch identity, and it is the property the per-clade tier cannot have,
+    since a branch above a clade founder belongs to every clade below it and
+    was emitted once per clade. And the two tables agree as multisets of
+    ``(clade, parent, child)``, which says the whole-tree extraction finds the
+    same branches and labels them the same way, not merely the same number.
+
+    Node names are deliberately **not** compared: each extraction numbers its
+    own nodes, so ``parent_name``/``child_name`` differ between the two tables
+    by construction. That is the reason the comparison is on sequence content.
+
+    **On the test data this is an equivalence check, not a demonstration of
+    the duplication fix.** The tree is small enough that every shared backbone
+    branch is dropped as ``identical_slice`` before it can be duplicated, so
+    the aggregate has no repeated ``child_name`` to remove and the two tables
+    are expected to match exactly. The summary says so when that is the case,
+    because green ticks here would otherwise read as evidence for a fix only a
+    production run can show.
+    """
+    import pandas as pd
+
+    differences = []
+    pcp_root = os.path.join(output_dir, "pcps")
+    if not os.path.isdir(pcp_root):
+        return [], ""
+
+    checked = 0
+    dup_agg = xclade = repeated = 0
+    for gene in sorted(os.listdir(pcp_root)):
+        gdir = os.path.join(pcp_root, gene)
+        if not os.path.isdir(gdir):
+            continue
+        units = [""] + sorted(
+            u for u in os.listdir(gdir)
+            if u.startswith("upto_") and os.path.isdir(os.path.join(gdir, u))
+        )
+        for unit in units:
+            whole = os.path.join(gdir, unit, "whole", "pcps.csv.gz")
+            agg = os.path.join(gdir, unit, "all_pcps.csv.gz")
+            if not os.path.exists(whole):
+                differences.append(f"{gene}/{unit or 'full tree'}: no whole/pcps.csv.gz")
+                continue
+            if not os.path.exists(agg):
+                continue
+            w = pd.read_csv(whole)
+            a = pd.read_csv(agg)
+            checked += 1
+
+            if "clade" not in w.columns:
+                differences.append(
+                    f"{gene}/{unit or 'full tree'}: whole/pcps.csv.gz has no "
+                    f"clade column; extract_mutations_from_pcps would read "
+                    f"every row as 'unknown'"
+                )
+                continue
+
+            n_dup = int(w["child_name"].duplicated().sum())
+            if n_dup:
+                differences.append(
+                    f"{gene}/{unit or 'full tree'}: {n_dup} duplicate "
+                    f"child_name(s) in whole/pcps.csv.gz; a branch must appear "
+                    f"once per unit"
+                )
+
+            key = ["clade", "parent", "child"]
+            wc = collections.Counter(map(tuple, w[key].values))
+            ac = collections.Counter(map(tuple, a[key].values))
+            if wc != ac:
+                differences.append(
+                    f"{gene}/{unit or 'full tree'}: whole and per-clade tables "
+                    f"disagree on (clade, parent, child): "
+                    f"{sum((wc - ac).values())} whole-only, "
+                    f"{sum((ac - wc).values())} aggregate-only"
+                )
+
+            dup_agg += int(a["child_name"].duplicated().sum())
+            pair = w.groupby(["parent_name", "child_name"])["clade"].nunique()
+            xclade += int((pair > 1).sum())
+            grp = w.groupby(key).size()
+            repeated += int((grp - 1)[grp > 1].sum())
+
+    if not checked:
+        return differences, ""
+    vacuous = (dup_agg == 0 and xclade == 0 and repeated == 0)
+    summary = (
+        f"{checked} (unit, gene) table(s); child_name unique in every one; "
+        f"(clade, parent, child) multisets match the per-clade aggregate; "
+        f"{dup_agg} duplicate child_name(s) in the aggregate, {xclade} "
+        f"cross-clade pair(s), {repeated} repeated in-clade row(s)"
+    )
+    if vacuous:
+        summary += (
+            " -- VACUOUS as a duplication check: this tree has nothing to "
+            "deduplicate, so the two tables would match identically without "
+            "the fix (see #169 criteria 1, 3, 4, 5, measurable only on a "
+            "production tree)"
+        )
+    return differences, summary
+
+
 def validate_whole_unit_trees(output_dir):
     """Each unit's whole tree holds exactly the samples its clades do (#169).
 
@@ -3407,12 +3511,13 @@ def main():
     cutoff_diffs, cutoff_summary = validate_cutoff_pcps(output_dir)
     arm_diffs, arm_summary = validate_subsample_arms(output_dir)
     whole_diffs, whole_summary = validate_whole_unit_trees(output_dir)
+    wpcp_diffs, wpcp_summary = validate_whole_pcps(output_dir)
     differences += (
         site_mask_diffs + mut_mask_diffs + reversion_diffs + global_mask_diffs
         + orf1ab_diffs + orf1b_diffs + glm_syn_diffs + codon_bg_diffs + era_diffs
         + serving_diffs
         + censor_diffs + nt_mask_diffs + superset_diffs + gzip_diffs
-        + rtt_diffs + cutoff_diffs + arm_diffs + whole_diffs
+        + rtt_diffs + cutoff_diffs + arm_diffs + whole_diffs + wpcp_diffs
     )
 
     if differences:
@@ -3471,6 +3576,8 @@ def main():
             print(f"  - Clade-subsampling arms: {arm_summary}")
         if whole_summary:
             print(f"  - Whole-unit trees: {whole_summary}")
+        if wpcp_summary:
+            print(f"  - Whole-unit PCPs: {wpcp_summary}")
         sys.exit(0)
 
 

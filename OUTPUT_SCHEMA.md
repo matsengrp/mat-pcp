@@ -24,6 +24,15 @@ A cutoff at or past the tree's last leaf reproduces the full tree's three files 
 
 ## Parent-Child Pairs (PCPs)
 
+### `pcps/{gene}/{cut_dir}whole/pcps.csv.gz` and `whole/filtered_branches.csv` (v14+)
+
+One PCP table per unit, extracted from `mat/whole/{cut_dir}tree.pb`. Same columns as `all_pcps.csv.gz` — `clade,parent_name,child_name,parent,child,branch_length` — and the same filters, but a branch appears **once per unit** rather than once per clade containing it.
+
+The `clade` column is written by the extraction itself rather than added from a filename, since one extraction spans every clade. A branch takes the clade of its **child** node, resolved to the nearest ancestor annotated with a clade that is in the unit's roster. Restricting to the roster is what makes this agree with the per-clade label: `matUtils` annotates every clade the tree carries, including ones `max_clades` or `clades_to_exclude` left out, while a per-clade extraction labels a branch by the subtree it came from. It is also what guarantees the `max_reversions_to_clade_founder` filter a founder to run against.
+
+`parent_name`/`child_name` are **not** comparable with the per-clade tables': each extraction numbers its own nodes. Compare on `(clade, parent, child)` instead.
+
+
 ### `pcps/{gene}/all_pcps.csv.gz` and `pcps/{gene}/{clade}_pcps.csv.gz`
 
 Curated parent-child sequence pairs extracted from the mutation-annotated tree. These represent evolutionary transitions along tree branches and are suitable for training sequence models (e.g., DASM).

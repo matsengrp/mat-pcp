@@ -52,6 +52,28 @@ report the input tree's annotations in the input tree's namespace. For the
 same reason nothing downstream may re-extract: `-s -t` and `-s -o` do not
 agree on node names for one sample list.
 
+#### One PCP extraction per unit (#169, step 2)
+
+New output `pcps/{gene}/{arm_dir}{cut_dir}whole/pcps.csv.gz`, with
+`whole/filtered_branches.csv` beside it: the unit's PCPs from its whole
+tree, where a branch appears once rather than once per clade containing
+it. Written **beside** the per-clade tier for now; step 5 retires that
+tier and makes this the unit's table.
+
+It carries `clade` itself, in `all_pcps.csv.gz`'s leading position,
+because one extraction spans every clade and there is no filename to
+read it off. A branch takes its child node's clade, resolved to the
+nearest ancestor annotated with a **roster** clade -- which is what
+makes the label agree with the per-clade path's and what guarantees the
+`max_reversions_to_clade_founder` filter a founder. `parent_name` and
+`child_name` are not comparable with the per-clade tables': each
+extraction numbers its own nodes.
+
+`pcp_from_tree.py` gained an optional `clade_founder_nts` input, the
+per-clade founder FASTAs in one file. The per-clade path is unchanged:
+all 120 of the test config's per-clade PCP files are byte-identical
+across the change.
+
 Remaining entries are filled in as the work lands.
 
 ### v13

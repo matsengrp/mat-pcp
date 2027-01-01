@@ -509,6 +509,10 @@ def cutoff_targets():
             targets.append(
                 os.path.join(outdir, "mat/whole", subdir, "clades.tsv")
             )
+            targets += [
+                os.path.join(outdir, "pcps", gene, subdir, "whole", "pcps.csv.gz")
+                for gene in PCP_GENES
+            ]
             # The neutral model refitted on that cutoff's corpus (#165).
             # ``era_fit_summary`` is what *builds* the per-era master and rates
             # tables -- they hang off it rather than off ``rule all``, exactly
@@ -620,6 +624,12 @@ rule all:
             os.path.join(OUTDIR, "{f}"),
             tree=TREE_LABELS,
             f=results_files,
+        ),
+        # One PCP table per unit, extracted from that whole tree (#169).
+        expand(
+            os.path.join(OUTDIR, "pcps/{gene}/whole/pcps.csv.gz"),
+            tree=TREE_LABELS,
+            gene=PCP_GENES,
         ),
         # The unit's whole tree and where each clade starts in it (#169).
         # Naming the clade table is enough: it pulls in the subtree, which pulls
@@ -2110,6 +2120,82 @@ rule extract_pcps_by_clade:
         os.path.join(OUTDIR, "benchmarks/{arm_dir}extract_pcps_{gene}_{clade}.tsv")
     log:
         os.path.join(OUTDIR, "log/{arm_dir}extract_pcps_{gene}_{clade}.log")
+    conda:
+        "envs/bte.yml"
+    script:
+        "scripts/pcp_from_tree.py"
+
+
+rule extract_pcps_whole:
+    """One PCP extraction per unit, from the unit's whole tree (#169, step 2).
+
+    Same script and same filters as ``extract_pcps_by_clade``; what differs is
+    that the tree spans every clade, so a branch is named once within the unit
+    and contributes one row. On the per-clade path a branch above a clade
+    founder belongs to every clade below it and was emitted once per clade --
+    5,596 ``(parent, child)`` pairs on 96,773 rows for the public tree's S
+    gene.
+
+    Two inputs change with the tree. The founder arrives as
+    ``clade_founder_nts.csv`` rather than one ``clade_founders/{clade}.fa``,
+    since one extraction spans many clades and a single founder sequence is no
+    longer meaningful; each clade's rows reproduce its FASTA byte for byte, so
+    this is a substitution rather than a new source. And the clade of each
+    branch comes from the MAT's own annotations, read off the tree object the
+    PCPs come from -- not from ``mat/whole/{cut_dir}clades.tsv``, which is the
+    same information published for consumers that do not load the tree. Node
+    names do not survive a re-extraction, so taking both from one tree is what
+    keeps them describing the same branches.
+
+    Output sits in a ``whole/`` subdirectory rather than being named
+    ``whole_pcps.csv.gz``: ``{clade}`` is slash-free, so a subdirectory cannot
+    be a valid ``{clade}`` match and needs no ``ruleorder`` against either
+    per-clade rule, where a ``whole_`` prefix would need two.
+
+    Written beside the per-clade tier for now, not instead of it. Step 5
+    retires that tier and makes this the unit's table; keeping both here is
+    what makes the duplication fix measurable -- the row counts, the
+    cross-clade pairs and the repeated pairs are all differences between two
+    files that exist at once.
+    """
+    input:
+        tree=os.path.join(OUTDIR, "mat/whole/{arm_dir}{cut_dir}tree.pb"),
+        gtf=rules.edit_ref_gtf.output.gtf,
+        fasta=rules.get_ref_fasta.output.ref_fasta,
+        clade_founder_nts=os.path.join(
+            OUTDIR, "{arm_dir}{cut_dir}clade_founder_nts.csv"
+        ),
+        coding_sites=rules.ref_coding_sites.output.csv
+    output:
+        pcps=os.path.join(
+            OUTDIR, "pcps/{gene}/{arm_dir}{cut_dir}whole/pcps.csv.gz"
+        ),
+        filtered_branches=os.path.join(
+            OUTDIR, "pcps/{gene}/{arm_dir}{cut_dir}whole/filtered_branches.csv"
+        )
+    params:
+        max_nt_mutations=config["max_nt_mutations"],
+        max_reversions_to_ref=config["max_reversions_to_ref"],
+        max_reversions_to_clade_founder=config["max_reversions_to_clade_founder"],
+        pcp_gene_cds_blocks=PCP_GENE_CDS_BLOCKS
+    threads: get_threads("extract_pcps")
+    resources:
+        # The same shape as ``extract_pcps_by_clade``'s, against a much larger
+        # input: that rule measured 230-277x its input .pb for ORF1a and 112x
+        # for S, and the whole tree's .pb is 665 MB at ``upto_2023-01-01``
+        # against 21J's 234 MB. The multiplier is therefore a forecast here,
+        # not a measurement, and the first production run is what replaces it.
+        # Like every other `mem_mb` here it is inert under the local executor.
+        mem_mb=lambda wildcards, input, attempt: max(
+            6000, int(300 * input.size_mb)
+        ) * attempt,
+        runtime=240
+    benchmark:
+        os.path.join(
+            OUTDIR, "benchmarks/{arm_dir}{cut_dir}extract_pcps_whole_{gene}.tsv"
+        )
+    log:
+        os.path.join(OUTDIR, "log/{arm_dir}{cut_dir}extract_pcps_whole_{gene}.log")
     conda:
         "envs/bte.yml"
     script:
