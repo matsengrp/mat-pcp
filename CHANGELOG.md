@@ -76,6 +76,22 @@ across the change.
 
 Remaining entries are filled in as the work lands.
 
+
+#### Duplication measured on production (#169)
+
+`workflow/scripts/measure_pcp_duplication.py` reports criteria 1, 3, 4 and 5
+for one unit and gene by differencing a whole-tree PCP table against the
+per-clade aggregate it replaces. Standalone, like `verify_withholding.py`.
+
+On `public_2026-08-06_v13`, gene S, full tree: duplicate copies are **263 rows
+of 771,940 (0.034%)**, not the 0.9% the issue forecast. Re-resolved stems add
+45 rows, so the net is -218 (-0.03%); at `upto_2023-01-01` the net is +26.
+`child_name` is unique in both whole-tree tables. All 53,181 repeated names in
+the v13 corpus are namespace collisions -- none shares a `(parent, child)`
+pair -- so repeated names measure the per-clade renumbering, not duplication.
+Cross-clade pairs survive nearly intact (5,559 against 5,596), confirming they
+are convergence; within-clade recurrence is preserved at 291,201 rows.
+
 ### v13
 
 **The reason for the bump is that a date cutoff is now a self-contained
