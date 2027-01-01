@@ -11,7 +11,10 @@ The only honest duplication measure is the multiset difference of
   two unrelated branches can share a name.  At ``upto_2023-01-01`` all 46,199
   repeated-name groups are collisions and none is a duplicate.
 * cross-clade ``(parent, child)`` pairs conflate duplication with
-  convergence, which is the larger term by far.
+  convergence, which is the larger term by far.  Their *count* barely moves
+  across the rebuild; their *breadth* does, because a backbone branch that
+  was re-extracted into 36 clade subtrees now exists once.  Both are
+  reported.
 
 Sequence columns are hashed rather than held: they are full gene nucleotide
 sequences, are never printed, and holding them costs several GB.
@@ -60,6 +63,7 @@ def describe(tag, path):
     repeated = {n for n, c in names.items() if c > 1}
     collisions = sum(1 for n in repeated if len(name_seqs[n]) > 1)
     cross_clade = sum(1 for k, c in pair_clades.items() if len(c) > 1)
+    widest = max((len(c) for c in pair_clades.values()), default=0)
     within = [
         (k, v) for k, v in pair_size.items()
         if v > 1 and len(pair_clades[k]) == 1
@@ -71,7 +75,8 @@ def describe(tag, path):
     print(f"  distinct child_name           {len(names):>12,}")
     print(f"  child_name repeated   [c1]    {len(repeated):>12,}"
           f"   of which namespace collisions: {collisions:,}")
-    print(f"  cross-clade pairs     [c3]    {cross_clade:>12,}")
+    print(f"  cross-clade pairs     [c3]    {cross_clade:>12,}"
+          f"   widest spans {widest} clades")
     print(f"  within-clade recurrence [c4]  {within_rows:>12,}"
           f"   over {len(within):,} pairs ({100 * within_rows / rows:.1f}%)")
     return rows, pair_size

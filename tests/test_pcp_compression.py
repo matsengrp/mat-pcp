@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pin the PCP gzip policy and the things it can silently break (#134).
 
-The four PCP families are written as ``.csv.gz``. That is a rename plus a
+The PCP families are written as ``.csv.gz``. That is a rename plus a
 compression policy, and three of its consequences are the kind that pass a
 pipeline run while being wrong:
 
@@ -42,11 +42,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_DIR = REPO_ROOT / "workflow"
 
-# The four families that must be gzipped, as they appear in Snakefile paths.
+# The families that must be gzipped, as they appear in Snakefile paths. #169
+# retired the per-clade pair (``{clade}_pcps`` and ``{clade}_pcps_dasm_ready``):
+# there is now one table per unit, so naming them here would assert that a
+# deleted rule still exists.
 PCP_FAMILY_STEMS = (
-    "{clade}_pcps",
     "all_pcps",
-    "{clade}_pcps_dasm_ready",
     "all_pcps_dasm_ready",
 )
 
@@ -323,7 +324,10 @@ def check_snakefile_paths():
             )
 
     if not failures:
-        print("  all four PCP families are .csv.gz; filtered-branch files stay .csv")
+        print(
+            f"  all {len(PCP_FAMILY_STEMS)} PCP families are .csv.gz; "
+            f"filtered-branch files stay .csv"
+        )
     return failures
 
 

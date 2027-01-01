@@ -91,10 +91,10 @@ def tree_outdir(label):
 TREE_LABEL_PATTERN = r"[A-Za-z0-9_.+-]+"
 
 # Path template for a clade's whole-genome founder FASTA (produced by rule
-# ``clade_founder_fasta``; consumed by ``extract_pcps_by_clade`` and
-# ``clade_founder_nts``). Defined once so a path change tracks in one place --
-# ``rules.clade_founder_fasta.output`` cannot be used at the
-# ``extract_pcps_by_clade`` site because that rule is parsed later in the file.
+# ``clade_founder_fasta``; consumed by ``clade_founder_nts``). Defined once so
+# a path change tracks in one place -- ``rules.clade_founder_fasta.output``
+# cannot be used at every consuming site, since that rule is parsed later in
+# the file.
 CLADE_FOUNDER_FASTA = os.path.join(OUTDIR, "clade_founders/{clade}.fa")
 
 # Same, for a clade's founder sliced down to one gene (produced by rule
@@ -302,11 +302,10 @@ wildcard_constraints:
     # prefix, so the two adjacent optional prefixes parse uniquely.
     #
     # Note this does **not** widen ``arm_dir``. Letting ``{arm_dir}`` itself
-    # admit ``upto_{cutoff}/`` would make ``extract_pcps_by_clade`` output the
-    # byte-identical path to ``extract_pcps_by_clade_upto`` (and the same for
-    # five more ``_upto`` twins), which the ``ruleorder`` lines below do not
-    # break and which surfaces as ``AmbiguousRuleException`` on targets
-    # ``rule all`` already requests.
+    # admit ``upto_{cutoff}/`` would make a rule and its ``_upto`` twin emit
+    # byte-identical paths, which surfaces as ``AmbiguousRuleException`` on
+    # targets ``rule all`` already requests. #169 retired the PCP twins, but
+    # the counts family still has them.
     cut_dir=cutoffs_mod.CUT_DIR_PATTERN,
 
 
@@ -319,14 +318,10 @@ wildcard_constraints:
 # per-clade rules; now that every path carries the ``{tree}`` wildcard, that
 # implicit tie-break is gone and we must state the preference explicitly.
 ruleorder: aggregate_mutation_counts > count_mutations_clade
-ruleorder: aggregate_clade_pcps > extract_pcps_by_clade
-ruleorder: curate_all_pcps_for_dasm > curate_pcps_for_dasm
 ruleorder: aggregate_aamut_fitness > aamut_fitness_by_clade
-# The same tie-break, one directory down, for the date-cutoff family (#149):
-# ``upto_{cutoff}/all_pcps.csv.gz`` is a valid ``{clade}`` match for
-# ``upto_{cutoff}/{clade}_pcps.csv.gz`` with ``clade=all``.
-ruleorder: aggregate_clade_pcps_upto > extract_pcps_by_clade_upto
-ruleorder: curate_all_pcps_for_dasm_upto > curate_pcps_for_dasm_upto
+# The PCP families no longer need a tie-break: #169 retired the per-clade
+# rules, so ``all_pcps.csv.gz`` is produced directly by ``extract_pcps_whole``
+# and nothing else matches that path.
 
 
 # =============================================================================
@@ -510,7 +505,7 @@ def cutoff_targets():
                 os.path.join(outdir, "mat/whole", subdir, "clades.tsv")
             )
             targets += [
-                os.path.join(outdir, "pcps", gene, subdir, "whole", "pcps.csv.gz")
+                os.path.join(outdir, "pcps", gene, subdir, "all_pcps.csv.gz")
                 for gene in PCP_GENES
             ]
             # The neutral model refitted on that cutoff's corpus (#165).
@@ -542,7 +537,6 @@ def cutoff_targets():
                     for name in (
                         "pcp_curation_report.txt",
                         "all_pcps_dasm_ready.csv.gz",
-                        "dasm_ready_per_clade.done",
                     )
                 ]
     return targets
@@ -560,8 +554,8 @@ def arm_targets():
     production config may set it: measured on the two 2026-08-06 trees,
     layering ``config/overlay-subsample-cap.yaml`` on the production config
     takes a ``--rerun-triggers mtime`` dry run from **1,123 jobs to 4,067**
-    (+528 ``extract_pcps_by_clade``, +1,248 ``curate_pcps_for_dasm``, and a
-    full re-aggregation per arm), at ~8 CPU-hours per full-size arm.
+    (measured before #169 retired the per-clade PCP rules, which removed
+    most of that fan-out), at ~8 CPU-hours per full-size arm.
     """
     if not SUBSAMPLE_ARMS:
         return []
@@ -580,7 +574,6 @@ def arm_targets():
                     for name in (
                         "pcp_curation_report.txt",
                         "all_pcps_dasm_ready.csv.gz",
-                        "dasm_ready_per_clade.done",
                     )
                 ]
     return targets
@@ -627,7 +620,7 @@ rule all:
         ),
         # One PCP table per unit, extracted from that whole tree (#169).
         expand(
-            os.path.join(OUTDIR, "pcps/{gene}/whole/pcps.csv.gz"),
+            os.path.join(OUTDIR, "pcps/{gene}/all_pcps.csv.gz"),
             tree=TREE_LABELS,
             gene=PCP_GENES,
         ),
@@ -639,8 +632,8 @@ rule all:
             tree=TREE_LABELS,
         ),
         # Per-gene PCP targets (tree x gene). The curation report pulls in each
-        # gene's ``pcps/{gene}/all_pcps.csv.gz`` (and thus the per-clade PCPs and
-        # gene-sliced founders).
+        # gene's ``pcps/{gene}/all_pcps.csv.gz``, which since #169 is written
+        # directly by ``extract_pcps_whole`` from the unit's whole tree.
         expand(
             os.path.join(OUTDIR, "pcps/{gene}/pcp_curation_report.txt"),
             tree=TREE_LABELS,
@@ -676,17 +669,14 @@ rule all:
             tree=TREE_LABELS,
             gene=PCP_GENES,
         ),
-        expand(
-            os.path.join(OUTDIR, "pcps/{gene}/dasm_ready_per_clade.done"),
-            tree=TREE_LABELS,
-            gene=PCP_GENES,
-        ),
-        # Per-gene PCP-vs-counts validation reports (tree x gene).
-        expand(
-            os.path.join(OUTDIR, "validation/{gene}/pcp_vs_counts_report.txt"),
-            tree=TREE_LABELS,
-            gene=PCP_GENES,
-        ),
+        # ``validate_pcp_vs_counts`` is deliberately NOT requested (#169,
+        # criterion 9). It compares PCP-derived amino-acid counts against the
+        # per-clade ``aamut_fitness`` tables, and since #169 the two sides are
+        # computed on different branch sets: PCPs come from the unit's whole
+        # tree, the counts chain still runs per clade. "Rewired" has no defined
+        # target, so it is left in place and unwired rather than rewritten.
+        # It was not a gate before either -- its S report carries 7,257
+        # discrepancies over 110,350 rows with no tolerance.
         # Date-cutoff PCP families (#149). Built per tree rather than as a flat
         # product because ``pcp_date_cutoffs`` is a per-tree setting; empty for
         # every config that does not set it.
@@ -1377,8 +1367,8 @@ def clades_w_adequate_counts_upto(wildcards, cutoff=None):
     ``{cutoff}`` wildcard; it defaults to ``wildcards.cutoff`` for the PCP
     family, which carries one (#163).
 
-    Order is not cosmetic. ``aggregate_clade_pcps`` concatenates its inputs in
-    order, so the aggregate's row order follows this list -- and the degenerate
+    Order is not cosmetic. The counts aggregators concatenate their inputs in
+    order, so an aggregate's row order follows this list -- and the degenerate
     arm (a cutoff equal to ``max_leaf_date``) is required to reproduce the
     full-tree aggregate byte-for-byte. Filtering ``clades_w_adequate_counts``
     rather than re-sorting the checkpoint's rows makes that identity hold by
@@ -1608,11 +1598,11 @@ def _requested_clades_by_cutoff(wildcards):
 # An **arm** is one per-clade cap. Everything an arm rebuilds follows from
 # re-extracting each thinned clade's subtree from a subsampled sample list,
 # because ``mat/clades/{clade}_samples.txt`` is the only
-# thing determining a clade's subtree: ``translate_mat``, ``mat_sample_paths``
-# and ``extract_pcps_by_clade`` all read ``mat_clade_subset`` and nothing below
-# it re-reads the full tree. Subsampling that one list therefore moves the
-# counts arm and the PCP arm together, by construction rather than by two
-# parallel wirings.
+# thing determining a clade's subtree: ``translate_mat`` and
+# ``mat_sample_paths`` read ``mat_clade_subset`` and nothing below it re-reads
+# the full tree. Since #169 the PCP arm reads the unit's whole tree instead,
+# which ``whole_unit_samples`` builds from these same per-clade lists, so
+# subsampling that one list still moves both arms together.
 #
 # **The rule for what an arm rebuilds is one line: rebuild anything that counts
 # mutations, reuse anything that was fitted or defined once.** Rebuilt, in
@@ -2045,91 +2035,10 @@ rule mat_whole_clades:
         """
 
 
-rule extract_pcps_by_clade:
-    """Extract and curate parent-child pairs from a clade-specific tree.
-
-    Drops branches whose parent/child are identical within the gene-region
-    slice in the same pass that constructs them. Emits both the curated PCP
-    table and a per-clade list of identical-slice branch IDs (consumed by
-    `count_mutations_clade` to harmonize mutation counting).
-    """
-    input:
-        # ``mat_clade_subset`` with ``cut_dir`` empty, spelled out rather than
-        # taken from ``rules.mat_clade_subset.output.tree``: this rule's own
-        # output carries no cutoff, so the wildcard could not be resolved from
-        # it. The date-truncated PCPs are ``extract_pcps_by_clade_upto``'s job
-        # and that rule names the cutoff path itself (#163).
-        tree=os.path.join(OUTDIR, "mat/clades/{arm_dir}{clade}_tree.pb"),
-        gtf=rules.edit_ref_gtf.output.gtf,
-        fasta=rules.get_ref_fasta.output.ref_fasta,
-        clade_founder_fasta=CLADE_FOUNDER_FASTA,
-        coding_sites=rules.ref_coding_sites.output.csv
-    output:
-        pcps=os.path.join(OUTDIR, "pcps/{gene}/{arm_dir}{clade}_pcps.csv.gz"),
-        filtered_branches=os.path.join(
-            OUTDIR, "pcps/{gene}/{arm_dir}{clade}_filtered_branches.csv"
-        )
-    params:
-        max_nt_mutations=config["max_nt_mutations"],
-        max_reversions_to_ref=config["max_reversions_to_ref"],
-        max_reversions_to_clade_founder=config["max_reversions_to_clade_founder"],
-        pcp_gene_cds_blocks=PCP_GENE_CDS_BLOCKS
-    threads: get_threads("extract_pcps")
-    resources:
-        # Measured on the v12 gisaid tree over the 422 full-tree benchmarks of
-        # this rule and `extract_pcps_by_clade_upto` pooled (197 + 225; both
-        # share this declaration, so both are counted): 482 MB median to
-        # 77.3 GB for ORF1a/21J, a 160x spread, because peak cost tracks the
-        # clade's subtree and the gene's CDS length together -- ORF1a peaks at
-        # 230-277x its input .pb, S near 108x. A flat 8000 under-granted 59 of
-        # those 422 and 12 exceeded 32 GB, while a flat value covering the tail
-        # (80000) would cap a 995 GB box at 12 concurrent jobs whose median
-        # need is under 500 MB. Scaling on input size instead leaves the small
-        # jobs small; `attempt` is the safety net for a tree outside the
-        # measured envelope.
-        #
-        # **The floor, not the multiplier, is what most jobs get, so it is
-        # sized against the #151 arms rather than the full tree.** 307 of the
-        # 449 checkable full-tree jobs are floor-bound, and *all 684* arm jobs
-        # are: thinning shrinks a clade's `.pb` without shrinking its PCP
-        # expansion proportionally, so an arm's peak/input runs to 737x against
-        # ORF1a's 230-277x at full depth -- `cap_50000_0` ORF1a/21J peaks at
-        # 5304 MB from an 8.4 MB subtree. A floor of 4000 therefore under-
-        # granted 2 of 684 arm jobs while under-granting none of the full-tree
-        # ones, which is exactly the population a root-only census cannot see.
-        # 6000 gives zero under-grants across all 1133 checkable jobs, and the
-        # `_upto` pairs are checkable too -- nothing in this Snakefile is
-        # `temp()`, so the cutoff subtrees persist (they were `mat/cutoffs/*.pb`
-        # when this was measured on v12; #163 moved them to
-        # `mat/clades/upto_*/`) and 653 of the 2100 cutoff
-        # jobs on the v12 gisaid tree carry a `max_rss`. None is under-granted
-        # and 192 are floor-bound, so the census is 1786 jobs rather than 1133.
-        # Their peak (ORF1a/21J at 2023-07-01, 77493 MB) sits 146 MB above its
-        # full-tree twin. An earlier draft of this comment called those pairs
-        # unverifiable *because* the subtrees were `temp()`, which they never
-        # were; the cost of that is 350 retained `.pb` files (17 GB apparent,
-        # 8.9 GB allocated) that no rule owns and nothing cleans up.
-        #
-        # Like every other `mem_mb` here this is inert under the local executor
-        # -- it records what the rule costs rather than limiting it.
-        mem_mb=lambda wildcards, input, attempt: max(
-            6000, int(300 * input.size_mb)
-        ) * attempt,
-        runtime=120
-    benchmark:
-        os.path.join(OUTDIR, "benchmarks/{arm_dir}extract_pcps_{gene}_{clade}.tsv")
-    log:
-        os.path.join(OUTDIR, "log/{arm_dir}extract_pcps_{gene}_{clade}.log")
-    conda:
-        "envs/bte.yml"
-    script:
-        "scripts/pcp_from_tree.py"
-
-
 rule extract_pcps_whole:
     """One PCP extraction per unit, from the unit's whole tree (#169, step 2).
 
-    Same script and same filters as ``extract_pcps_by_clade``; what differs is
+    Same script and same filters as the retired per-clade rule; what differs is
     that the tree spans every clade, so a branch is named once within the unit
     and contributes one row. On the per-clade path a branch above a clade
     founder belongs to every clade below it and was emitted once per clade --
@@ -2147,16 +2056,10 @@ rule extract_pcps_whole:
     names do not survive a re-extraction, so taking both from one tree is what
     keeps them describing the same branches.
 
-    Output sits in a ``whole/`` subdirectory rather than being named
-    ``whole_pcps.csv.gz``: ``{clade}`` is slash-free, so a subdirectory cannot
-    be a valid ``{clade}`` match and needs no ``ruleorder`` against either
-    per-clade rule, where a ``whole_`` prefix would need two.
-
-    Written beside the per-clade tier for now, not instead of it. Step 5
-    retires that tier and makes this the unit's table; keeping both here is
-    what makes the duplication fix measurable -- the row counts, the
-    cross-clade pairs and the repeated pairs are all differences between two
-    files that exist at once.
+    This is the unit's PCP table: ``all_pcps.csv.gz``, written directly
+    rather than concatenated from per-clade parts (#169, step 5). The
+    per-clade tier it replaced is gone, so no ``ruleorder`` is needed to keep
+    ``all_pcps.csv.gz`` from matching a ``{clade}`` pattern.
     """
     input:
         tree=os.path.join(OUTDIR, "mat/whole/{arm_dir}{cut_dir}tree.pb"),
@@ -2168,10 +2071,10 @@ rule extract_pcps_whole:
         coding_sites=rules.ref_coding_sites.output.csv
     output:
         pcps=os.path.join(
-            OUTDIR, "pcps/{gene}/{arm_dir}{cut_dir}whole/pcps.csv.gz"
+            OUTDIR, "pcps/{gene}/{arm_dir}{cut_dir}all_pcps.csv.gz"
         ),
         filtered_branches=os.path.join(
-            OUTDIR, "pcps/{gene}/{arm_dir}{cut_dir}whole/filtered_branches.csv"
+            OUTDIR, "pcps/{gene}/{arm_dir}{cut_dir}filtered_branches.csv"
         )
     params:
         max_nt_mutations=config["max_nt_mutations"],
@@ -2180,12 +2083,13 @@ rule extract_pcps_whole:
         pcp_gene_cds_blocks=PCP_GENE_CDS_BLOCKS
     threads: get_threads("extract_pcps")
     resources:
-        # The same shape as ``extract_pcps_by_clade``'s, against a much larger
-        # input: that rule measured 230-277x its input .pb for ORF1a and 112x
-        # for S, and the whole tree's .pb is 665 MB at ``upto_2023-01-01``
-        # against 21J's 234 MB. The multiplier is therefore a forecast here,
-        # not a measurement, and the first production run is what replaces it.
-        # Like every other `mem_mb` here it is inert under the local executor.
+        # Measured for S on the public tree: 90.9 GB peak on the full tree
+        # (752 MB .pb, 121x) and 78.4 GB at ``upto_2023-01-01`` (665 MB,
+        # 118x). ORF1a is unmeasured here; the retired per-clade rule put it
+        # at 230-277x its input, which is 175-210 GB on the full tree, so one
+        # multiplier cannot serve both genes and criterion 8 wants a per-gene
+        # table. Like every other `mem_mb` here it is inert under the local
+        # executor.
         mem_mb=lambda wildcards, input, attempt: max(
             6000, int(300 * input.size_mb)
         ) * attempt,
@@ -2202,39 +2106,29 @@ rule extract_pcps_whole:
         "scripts/pcp_from_tree.py"
 
 
-rule aggregate_clade_pcps:
-    """Aggregate a gene's clade-specific PCPs into a single file."""
-    input:
-        pcps=lambda wc: per_unit_clade_inputs(
-            os.path.join(OUTDIR, "pcps", wc.gene, "{arm_dir}{clade}_pcps.csv.gz"), wc
-        )
-    output:
-        all_pcps=os.path.join(OUTDIR, "pcps/{gene}/{arm_dir}all_pcps.csv.gz")
-    log:
-        os.path.join(OUTDIR, "log/{arm_dir}aggregate_clade_pcps_{gene}.log")
-    conda:
-        "envs/default.yml"
-    script:
-        "scripts/aggregate_clade_pcps.py"
+rule curation_report:
+    """One unit's filtered-branch IDs and curation report (#169, step 5).
 
-
-rule aggregate_filtered_branches:
-    """Aggregate per-clade filtered branch IDs and create curation report."""
+    One rule for every unit, since ``extract_pcps_whole`` already writes one
+    table per unit; the per-clade pair this replaced had to concatenate, and
+    read each clade's name off its filename to break the report down. The
+    clade now arrives as a column, written by ``pcp_from_tree.py``, so the
+    report keeps its per-clade breakdown without the per-clade files.
+    """
     input:
-        curated_pcps=rules.aggregate_clade_pcps.output.all_pcps,
-        filtered_branches=lambda wc: per_unit_clade_inputs(
-            os.path.join(
-                OUTDIR, "pcps", wc.gene, "{arm_dir}{clade}_filtered_branches.csv"
-            ),
-            wc,
-        )
+        curated_pcps=rules.extract_pcps_whole.output.pcps,
+        filtered_branches=rules.extract_pcps_whole.output.filtered_branches
     output:
-        report=os.path.join(OUTDIR, "pcps/{gene}/{arm_dir}pcp_curation_report.txt"),
+        report=os.path.join(
+            OUTDIR, "pcps/{gene}/{arm_dir}{cut_dir}pcp_curation_report.txt"
+        ),
         filtered_branches=os.path.join(
-            OUTDIR, "pcps/{gene}/{arm_dir}filtered_branch_ids.csv"
+            OUTDIR, "pcps/{gene}/{arm_dir}{cut_dir}filtered_branch_ids.csv"
         )
     log:
-        os.path.join(OUTDIR, "log/{arm_dir}aggregate_filtered_branches_{gene}.log")
+        os.path.join(
+            OUTDIR, "log/{arm_dir}{cut_dir}curation_report_{gene}.log"
+        )
     conda:
         "envs/default.yml"
     script:
@@ -2257,51 +2151,6 @@ rule aggregate_filtered_branches:
 #
 # Once v2 ships, these outputs replace the post-hoc
 # ``data-central/scripts/filter_viral_pcps.sh`` step.
-
-rule curate_pcps_for_dasm:
-    """Apply DASM-ready filters and train/val split to one clade's gene PCPs.
-
-    Fanned over ``pcp_genes`` x clades: each protein's PCPs are filtered
-    against that protein's own nucleotide mask
-    (``pcps/{gene}/masked_nt_sites.csv``). Through v12 that was the same mask
-    widened to codons; #158 retired the codon file so this filter and DASM's
-    loss read one mask at one granularity.
-    """
-    input:
-        pcps=os.path.join(OUTDIR, "pcps/{gene}/{arm_dir}{clade}_pcps.csv.gz"),
-        # The mask is deliberately **not** arm-prefixed. It is invariant to
-        # sampling depth by construction: ``masked_nt_sites.py`` derives it
-        # from the config, the ProblematicSites VCF and ``site_include_range``
-        # -- never from a count column -- and reconciles it against
-        # ``exclude``, which ``masking.compute_exclusions`` likewise derives
-        # from config, the VCF, ``usher_masked_sites.yaml`` and the founder
-        # grid. So reusing it is a no-op rather than a leak, unlike #149's
-        # temporal carve-out.
-        mask_sites=os.path.join(OUTDIR, "pcps/{gene}/masked_nt_sites.csv")
-    output:
-        dasm_ready=os.path.join(
-            OUTDIR, "pcps/{gene}/{arm_dir}{clade}_pcps_dasm_ready.csv.gz"
-        ),
-        report=os.path.join(
-            OUTDIR, "pcps/{gene}/{arm_dir}{clade}_dasm_filter_report.txt"
-        ),
-        stats=os.path.join(
-            OUTDIR, "pcps/{gene}/{arm_dir}{clade}_dasm_filter_stats.json"
-        )
-    params:
-        seed=1729,
-        val_fraction=0.10
-    benchmark:
-        os.path.join(
-            OUTDIR, "benchmarks/{arm_dir}curate_pcps_for_dasm_{gene}_{clade}.tsv"
-        )
-    log:
-        os.path.join(OUTDIR, "log/{arm_dir}curate_pcps_for_dasm_{gene}_{clade}.log")
-    conda:
-        "envs/default.yml"
-    script:
-        "scripts/curate_pcps_for_dasm.py"
-
 
 rule curate_all_pcps_for_dasm:
     """Apply DASM-ready filters and train/val split to the all-clades aggregate.
@@ -2331,30 +2180,6 @@ rule curate_all_pcps_for_dasm:
         "envs/default.yml"
     script:
         "scripts/curate_pcps_for_dasm.py"
-
-
-def _dasm_ready_per_clade_outputs(wildcards):
-    """One gene's per-clade dasm-ready outputs - fans over clades_w_adequate_counts."""
-    return per_unit_clade_inputs(
-        os.path.join(
-            OUTDIR, "pcps", wildcards.gene, "{arm_dir}{clade}_pcps_dasm_ready.csv.gz"
-        ),
-        wildcards,
-    )
-
-
-rule dasm_ready_pcps_all_clades:
-    """Collector target for one gene's per-clade DASM-ready outputs.
-
-    Aggregates a gene's per-clade ``*_pcps_dasm_ready.csv.gz`` files into a single
-    "everything is built" signal so ``rule all`` can depend on one path per gene.
-    """
-    input:
-        _dasm_ready_per_clade_outputs
-    output:
-        sentinel=os.path.join(OUTDIR, "pcps/{gene}/{arm_dir}dasm_ready_per_clade.done")
-    shell:
-        "touch {output.sentinel}"
 
 
 # =============================================================================
@@ -2509,174 +2334,6 @@ rule samples_upto_cutoff:
         "scripts/samples_upto_cutoff.py"
 
 
-rule extract_pcps_by_clade_upto:
-    """Extract and curate PCPs from one clade's date-truncated subtree.
-
-    The same ``pcp_from_tree.py`` as the full-tree path, with the same params --
-    the only difference is the tree it is handed. Clade founders are deliberately
-    *not* recomputed per cutoff: a clade's founder is a property of the clade's
-    defining mutations, not of which of its samples have been collected yet.
-    """
-    input:
-        # ``mat_clade_subset`` with ``cut_dir`` set. The rule that used to live
-        # here (``mat_clade_subset_upto``) ran the identical
-        # ``matUtils extract -s`` against the identical whole filtered tree,
-        # and became redundant once the cutoff's sample list moved onto the
-        # ``mat/clades/`` hook (#163).
-        tree=os.path.join(OUTDIR, "mat/clades/upto_{cutoff}/{clade}_tree.pb"),
-        gtf=rules.edit_ref_gtf.output.gtf,
-        fasta=rules.get_ref_fasta.output.ref_fasta,
-        clade_founder_fasta=CLADE_FOUNDER_FASTA,
-        coding_sites=rules.ref_coding_sites.output.csv
-    output:
-        pcps=os.path.join(OUTDIR, "pcps/{gene}/upto_{cutoff}/{clade}_pcps.csv.gz"),
-        filtered_branches=os.path.join(
-            OUTDIR, "pcps/{gene}/upto_{cutoff}/{clade}_filtered_branches.csv"
-        )
-    params:
-        max_nt_mutations=config["max_nt_mutations"],
-        max_reversions_to_ref=config["max_reversions_to_ref"],
-        max_reversions_to_clade_founder=config["max_reversions_to_clade_founder"],
-        pcp_gene_cds_blocks=PCP_GENE_CDS_BLOCKS
-    threads: get_threads("extract_pcps")
-    resources:
-        # Measured on the v12 gisaid tree over the 422 full-tree benchmarks of
-        # this rule and `extract_pcps_by_clade_upto` pooled (197 + 225; both
-        # share this declaration, so both are counted): 482 MB median to
-        # 77.3 GB for ORF1a/21J, a 160x spread, because peak cost tracks the
-        # clade's subtree and the gene's CDS length together -- ORF1a peaks at
-        # 230-277x its input .pb, S near 108x. A flat 8000 under-granted 59 of
-        # those 422 and 12 exceeded 32 GB, while a flat value covering the tail
-        # (80000) would cap a 995 GB box at 12 concurrent jobs whose median
-        # need is under 500 MB. Scaling on input size instead leaves the small
-        # jobs small; `attempt` is the safety net for a tree outside the
-        # measured envelope.
-        #
-        # **The floor, not the multiplier, is what most jobs get, so it is
-        # sized against the #151 arms rather than the full tree.** 307 of the
-        # 449 checkable full-tree jobs are floor-bound, and *all 684* arm jobs
-        # are: thinning shrinks a clade's `.pb` without shrinking its PCP
-        # expansion proportionally, so an arm's peak/input runs to 737x against
-        # ORF1a's 230-277x at full depth -- `cap_50000_0` ORF1a/21J peaks at
-        # 5304 MB from an 8.4 MB subtree. A floor of 4000 therefore under-
-        # granted 2 of 684 arm jobs while under-granting none of the full-tree
-        # ones, which is exactly the population a root-only census cannot see.
-        # 6000 gives zero under-grants across all 1133 checkable jobs, and the
-        # `_upto` pairs are checkable too -- nothing in this Snakefile is
-        # `temp()`, so the cutoff subtrees persist (they were `mat/cutoffs/*.pb`
-        # when this was measured on v12; #163 moved them to
-        # `mat/clades/upto_*/`) and 653 of the 2100 cutoff
-        # jobs on the v12 gisaid tree carry a `max_rss`. None is under-granted
-        # and 192 are floor-bound, so the census is 1786 jobs rather than 1133.
-        # Their peak (ORF1a/21J at 2023-07-01, 77493 MB) sits 146 MB above its
-        # full-tree twin. An earlier draft of this comment called those pairs
-        # unverifiable *because* the subtrees were `temp()`, which they never
-        # were; the cost of that is 350 retained `.pb` files (17 GB apparent,
-        # 8.9 GB allocated) that no rule owns and nothing cleans up.
-        #
-        # Like every other `mem_mb` here this is inert under the local executor
-        # -- it records what the rule costs rather than limiting it.
-        mem_mb=lambda wildcards, input, attempt: max(
-            6000, int(300 * input.size_mb)
-        ) * attempt,
-        runtime=120
-    benchmark:
-        os.path.join(
-            OUTDIR, "benchmarks/extract_pcps_{gene}_upto_{cutoff}_{clade}.tsv"
-        )
-    log:
-        os.path.join(OUTDIR, "log/extract_pcps_{gene}_upto_{cutoff}_{clade}.log")
-    conda:
-        "envs/bte.yml"
-    script:
-        "scripts/pcp_from_tree.py"
-
-
-rule aggregate_clade_pcps_upto:
-    """Aggregate one (gene, cutoff)'s per-clade PCPs into a single file."""
-    input:
-        pcps=lambda wc: per_clade_inputs_upto(
-            os.path.join(
-                OUTDIR, "pcps", wc.gene, "upto_{cutoff}", "{clade}_pcps.csv.gz"
-            ),
-            wc,
-        )
-    output:
-        all_pcps=os.path.join(OUTDIR, "pcps/{gene}/upto_{cutoff}/all_pcps.csv.gz")
-    log:
-        os.path.join(OUTDIR, "log/aggregate_clade_pcps_{gene}_upto_{cutoff}.log")
-    conda:
-        "envs/default.yml"
-    script:
-        "scripts/aggregate_clade_pcps.py"
-
-
-rule aggregate_filtered_branches_upto:
-    """One (gene, cutoff)'s filtered-branch IDs and curation report."""
-    input:
-        curated_pcps=rules.aggregate_clade_pcps_upto.output.all_pcps,
-        filtered_branches=lambda wc: per_clade_inputs_upto(
-            os.path.join(
-                OUTDIR, "pcps", wc.gene, "upto_{cutoff}",
-                "{clade}_filtered_branches.csv",
-            ),
-            wc,
-        )
-    output:
-        report=os.path.join(
-            OUTDIR, "pcps/{gene}/upto_{cutoff}/pcp_curation_report.txt"
-        ),
-        filtered_branches=os.path.join(
-            OUTDIR, "pcps/{gene}/upto_{cutoff}/filtered_branch_ids.csv"
-        )
-    log:
-        os.path.join(
-            OUTDIR, "log/aggregate_filtered_branches_{gene}_upto_{cutoff}.log"
-        )
-    conda:
-        "envs/default.yml"
-    script:
-        "scripts/aggregate_filtered_branches.py"
-
-
-rule curate_pcps_for_dasm_upto:
-    """DASM-ready filters and train/val split for one clade at one cutoff.
-
-    Reads the full tree's ``pcps/{gene}/masked_nt_sites.csv`` -- see the leakage
-    note at the top of this section. Seed 1729, matching the per-clade
-    full-tree rule, so a clade's train/val assignment differs between cutoffs
-    only where the row set does.
-    """
-    input:
-        pcps=os.path.join(OUTDIR, "pcps/{gene}/upto_{cutoff}/{clade}_pcps.csv.gz"),
-        mask_sites=os.path.join(OUTDIR, "pcps/{gene}/masked_nt_sites.csv")
-    output:
-        dasm_ready=os.path.join(
-            OUTDIR, "pcps/{gene}/upto_{cutoff}/{clade}_pcps_dasm_ready.csv.gz"
-        ),
-        report=os.path.join(
-            OUTDIR, "pcps/{gene}/upto_{cutoff}/{clade}_dasm_filter_report.txt"
-        ),
-        stats=os.path.join(
-            OUTDIR, "pcps/{gene}/upto_{cutoff}/{clade}_dasm_filter_stats.json"
-        )
-    params:
-        seed=1729,
-        val_fraction=0.10
-    benchmark:
-        os.path.join(
-            OUTDIR,
-            "benchmarks/curate_pcps_for_dasm_{gene}_upto_{cutoff}_{clade}.tsv"
-        )
-    log:
-        os.path.join(
-            OUTDIR, "log/curate_pcps_for_dasm_{gene}_upto_{cutoff}_{clade}.log"
-        )
-    conda:
-        "envs/default.yml"
-    script:
-        "scripts/curate_pcps_for_dasm.py"
-
 
 rule curate_all_pcps_for_dasm_upto:
     """DASM-ready filters and train/val split for one cutoff's aggregate.
@@ -2710,24 +2367,6 @@ rule curate_all_pcps_for_dasm_upto:
         "envs/default.yml"
     script:
         "scripts/curate_pcps_for_dasm.py"
-
-
-rule dasm_ready_pcps_all_clades_upto:
-    """Collector for one (gene, cutoff)'s per-clade DASM-ready outputs."""
-    input:
-        lambda wc: per_clade_inputs_upto(
-            os.path.join(
-                OUTDIR, "pcps", wc.gene, "upto_{cutoff}",
-                "{clade}_pcps_dasm_ready.csv.gz",
-            ),
-            wc,
-        )
-    output:
-        sentinel=os.path.join(
-            OUTDIR, "pcps/{gene}/upto_{cutoff}/dasm_ready_per_clade.done"
-        )
-    shell:
-        "touch {output.sentinel}"
 
 
 # =============================================================================
@@ -3693,7 +3332,7 @@ rule masked_nt_sites:
     consumers: re-running that rule to add an output would have restated every
     PCP for a file nothing yet read. It carried the codon file as an *input* so
     the two granularities could be cross-checked (guard 2). #158 retired the
-    codon file and pointed ``curate_pcps_for_dasm`` here instead, so that input
+    codon file and pointed the DASM curation rule here instead, so that input
     and that guard are gone -- this is now the only producer of the
     clade-independent mask, at the granularity the loss uses.
 
@@ -3701,8 +3340,9 @@ rule masked_nt_sites:
     and one pass over ``counts_all.csv``'s two reconciliation columns.
     """
     input:
-        # Full tree, not the arm's, for the same reason ``curate_pcps_for_dasm``
-        # reads the full tree's mask: the global mask is invariant to sampling
+        # Full tree, not the arm's, for the same reason
+        # ``curate_all_pcps_for_dasm`` reads the full tree's mask: the global
+        # mask is invariant to sampling
         # depth by construction (it never reads a count column, only
         # `exclude`).
         counts=os.path.join(OUTDIR, "counts_all.csv"),

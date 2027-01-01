@@ -9,7 +9,7 @@ fused into one pass so no `_pcps_raw.csv` intermediate is needed.
 
 Outputs:
   pcps              CSV of curated PCPs (no identical parent/child within slice).
-  filtered_branches CSV with a single `child_name` column listing branches that
+  filtered_branches CSV listing branches that
                     were dropped because the slice was identical.
 """
 
@@ -436,7 +436,13 @@ class PCPHelper:
         # see a single curated output and no `_pcps_raw.csv` intermediate.
         identical_mask = pcp_df["parent"] == pcp_df["child"]
         n_identical = int(identical_mask.sum())
-        filtered_df = pcp_df.loc[identical_mask, ["child_name"]].reset_index(drop=True)
+        # Carry the clade when there is one, so a whole-tree extraction can
+        # still produce the per-clade breakdown in ``pcp_curation_report.txt``
+        # that ``aggregate_filtered_branches`` used to get from the file names.
+        filtered_cols = ["child_name"]
+        if "clade" in pcp_df.columns:
+            filtered_cols.append("clade")
+        filtered_df = pcp_df.loc[identical_mask, filtered_cols].reset_index(drop=True)
         pcp_df = pcp_df.loc[~identical_mask].reset_index(drop=True)
         log(f"  identical: {n_identical}")
         log(f"Final PCPs: {len(pcp_df)} (dropped {n_identical} identical)")

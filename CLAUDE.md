@@ -387,7 +387,9 @@ mat-pcp/
    *cross-implementation* check against `dasm2 preprocess`, which writes plain
    CSV, so `test_summary.py` hashes the **decompressed** stream and the sentinel
    value is unchanged by compression — re-baselining it to a compressed-file md5
-   would silently retire the check; (b) pandas' gzip output embeds `mtime=now`
+   would silently retire the check. Since v14 (#169) it pins `content_checksum`,
+   the same stream with `parent_name`/`child_name` dropped, so a re-extraction
+   that renumbers nodes no longer moves it; (b) pandas' gzip output embeds `mtime=now`
    *and* the output filename (the FNAME flag), so `mtime=0` is required for a
    re-run to be byte-identical, which matters because `data-central` manifests pin
    `md5`/`xxh3` per file; (c) `aggregate_clade_pcps.py` derives the `clade` column
@@ -1604,8 +1606,10 @@ mat-pcp/
     mutation-tests the reader by editing **`workflow/modules/masking.py`** --
     which is why `read_masked_nt_indices` lives there rather than in the script.
 
-    *`DASM_READY_ALL_SENTINEL_MD5` does not move, and that is a fact about the
-    sentinel rather than about the change.* It is a cross-implementation check
+    *`DASM_READY_ALL_SENTINEL_MD5` did not move for #158, and that was a fact
+    about the sentinel rather than about the change.* (v14 moved it once, for the
+    reason recorded at its declaration: #169 renumbers nodes, so it now pins a
+    name-independent hash. Nothing in this entry is changed by that.) It is a cross-implementation check
     against `dasm2 preprocess`, whose own masking is still codon-granular, so the
     two implementations now deliberately disagree wherever a masked codon holds
     an unmasked mutated nucleotide. The claim is narrowed in writing to filters

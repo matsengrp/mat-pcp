@@ -89,9 +89,50 @@ of 771,940 (0.034%)**, not the 0.9% the issue forecast. Re-resolved stems add
 `child_name` is unique in both whole-tree tables. All 53,181 repeated names in
 the v13 corpus are namespace collisions -- none shares a `(parent, child)`
 pair -- so repeated names measure the per-clade renumbering, not duplication.
-Cross-clade pairs survive nearly intact (5,559 against 5,596), confirming they
-are convergence; within-clade recurrence is preserved at 291,201 rows.
+Cross-clade pairs survive nearly intact in *number* (5,559 against 5,596), so
+most are convergence -- but their *breadth* collapses, the widest going from
+36 clades to 7, which is where the duplication sat: backbone branches
+re-extracted into every clade subtree. Within-clade recurrence is preserved
+at 291,201 rows.
 
+
+#### One PCP table per unit; the per-clade tier is retired (#169, step 5)
+
+`extract_pcps_whole` now writes `pcps/{gene}/{cut_dir}all_pcps.csv.gz` directly
+instead of a `whole/` subdirectory, and eight rules are gone:
+`extract_pcps_by_clade`, `aggregate_clade_pcps`, `curate_pcps_for_dasm`,
+`dasm_ready_pcps_all_clades` and each one's `_upto` twin. The two
+`aggregate_filtered_branches` rules merged into one `curation_report` on the
+`{arm_dir}{cut_dir}` prefix. Four `ruleorder` directives went with them: they
+existed only to stop `all_pcps.csv.gz` matching a `{clade}` pattern, and there
+is no `{clade}` PCP rule left to collide with.
+
+`{clade}_pcps.csv.gz`, `{clade}_pcps_dasm_ready.csv.gz` and
+`{clade}_filtered_branches.csv` are no longer produced -- about 7,200 files and
+15 GB per tree, which nothing read. Every unit keeps
+`all_pcps_dasm_ready.csv.gz`, which is what downstream training consumes, and
+`pcp_curation_report.txt`. The report keeps its per-clade breakdown because
+`pcp_from_tree.py` now writes a `clade` column beside `child_name` in
+`filtered_branches.csv`; it used to read the clade off each per-clade filename.
+
+`validate_pcp_vs_counts` is deliberately unwired rather than rewired. It
+compares PCP-derived amino-acid counts against per-clade `aamut_fitness`
+tables, and the two sides are now computed on different branch sets, so
+"rewired" has no defined target. `extract_mutations_from_pcps` drops out with
+it, being its only consumer.
+
+**`DASM_READY_ALL_SENTINEL_MD5` moved, for the first time, and the reason is
+recorded at its declaration.** The whole-tree extraction numbers its own nodes,
+so `parent_name`/`child_name` changed. That was verified rather than assumed:
+the pre-#169 pipeline was rebuilt at commit `0094d68` and compared column by
+column. `clade`, `parent`, `child`, `branch_length` and `in_train` are
+identical, the same row is held out, row order is unchanged, and the old build
+reproduces the old value `5e538bd088e676b485a11a04745221e9` exactly. The
+sentinel now pins `content_checksum`, the decompressed stream with the two name
+columns dropped, so it survives a renumbering instead of breaking on one. Its
+claim is unchanged -- filters 1-5 plus the train/val RNG match `dasm2
+preprocess` -- and a negative test confirms it still fails when one `in_train`
+value is flipped.
 ### v13
 
 **The reason for the bump is that a date cutoff is now a self-contained

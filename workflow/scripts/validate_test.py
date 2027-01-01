@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Validate test pipeline outputs against expected results."""
 
-import collections
 import filecmp
 import glob
 import json
@@ -45,7 +44,23 @@ SPIKE_19A_SENTINEL_MD5 = "b948f2a1f20edbce64cfff1dc540c119"
 # cross-implementation check, and it would not even be stable, since pandas
 # embeds the output filename in the gzip header (FNAME) and, unless
 # ``mtime=0`` is passed, the write time as well.
-DASM_READY_ALL_SENTINEL_MD5 = "5e538bd088e676b485a11a04745221e9"
+#
+# **v14 (#169) re-pinned this once, to a node-name-independent hash.** The
+# value was ``5e538bd088e676b485a11a04745221e9`` over the whole decompressed
+# stream. #169 extracts PCPs from one whole tree per unit instead of one
+# subtree per clade, and an extraction numbers its own nodes, so
+# ``parent_name``/``child_name`` changed while nothing else did. That was
+# verified rather than assumed: the pre-#169 pipeline was rebuilt at commit
+# ``0094d68`` and its output compared column by column against the new one.
+# ``clade``, ``parent``, ``child``, ``branch_length`` and ``in_train`` are
+# identical, the same row is held out, and row order is unchanged -- only the
+# two name columns differ, and the old build reproduces the old value exactly.
+# The sentinel now pins ``content_checksum``, which drops those two columns,
+# so it survives a renumbering instead of breaking on one. Row order is still
+# part of what it pins, because the train/val split is positional. The claim
+# is unchanged: filters 1-5 plus the train/val RNG match ``dasm2 preprocess``.
+# Do NOT re-baseline it for any other reason.
+DASM_READY_ALL_SENTINEL_MD5 = "cf132e1befe389a11eaadef5658e482c"
 
 
 def is_close(actual, expected, rel_tol=1e-6, abs_tol=1e-9):
@@ -248,20 +263,27 @@ def compare_summaries(actual, expected):
             # must equal the dasm2 reference output (proves byte-equivalence
             # to filter_viral_pcps.sh). Taken on the decompressed stream since
             # #134, so the expected value is unchanged by compression.
-            if act_agg.get('checksum') and act_agg.get('checksum') != DASM_READY_ALL_SENTINEL_MD5:
+            act_content = act_agg.get('content_checksum')
+            if act_content and act_content != DASM_READY_ALL_SENTINEL_MD5:
                 differences.append(
                     f"dasm_ready aggregate sentinel md5 mismatch: expected "
-                    f"{DASM_READY_ALL_SENTINEL_MD5}, got {act_agg.get('checksum')}"
+                    f"{DASM_READY_ALL_SENTINEL_MD5}, got {act_content}"
+                )
+            elif not act_content:
+                differences.append(
+                    "dasm_ready aggregate has no content_checksum; the "
+                    "cross-implementation sentinel cannot be checked"
                 )
 
-            # Per-clade checksum diffs
-            for clade, exp_md5 in exp_dasm.get('per_clade_checksums', {}).items():
-                act_md5 = act_dasm.get('per_clade_checksums', {}).get(clade)
-                if act_md5 != exp_md5:
-                    differences.append(
-                        f"dasm_ready per-clade {clade} md5 mismatch: expected "
-                        f"{exp_md5}, got {act_md5}"
-                    )
+            # #169 retired the per-clade dasm-ready tier, so the assertion
+            # inverts: these files must NOT exist. Their checksums are gone
+            # from the fixture; any that reappear mean a rule was restored.
+            stale = act_dasm.get('per_clade_checksums', {})
+            if stale:
+                differences.append(
+                    f"per-clade dasm_ready files still produced: "
+                    f"{sorted(stale)} -- #169 retired that tier"
+                )
 
     # Check aamut_fitness outputs
     if expected.get('aamut_fitness_summary'):
@@ -1732,6 +1754,7 @@ def validate_cutoff_pcps(output_dir):
 
     n_checked_pcps = 0
     n_late = 0
+    _unit_pcp_cache = {}
     for _, row in summary.iterrows():
         cutoff, clade, subdir = row["cutoff"], row["clade"], row["output_subdir"]
         included = bool(row["included"])
@@ -1771,24 +1794,44 @@ def validate_cutoff_pcps(output_dir):
                 f"{samples_path} exists -- a stale intermediate from an "
                 f"earlier fan-out, not a skip"
             )
+        # Since #169 there is one table per (cutoff, gene) carrying a ``clade``
+        # column, so inclusion is read off that column rather than off the
+        # existence of a per-clade file. The "recorded but not performed" test
+        # survives unchanged in meaning: an excluded clade must contribute no
+        # rows. The reverse does not hold -- an included clade may legitimately
+        # contribute none, since every one of its branches can fail QC -- and
+        # the old check could not see that either, because it only required the
+        # file to exist, not to be non-empty.
         for gene in genes:
-            pcp_path = os.path.join(pcps_root, gene, subdir, f"{clade}_pcps.csv.gz")
-            if included and not os.path.isfile(pcp_path):
-                diffs.append(f"{cutoff}/{clade}: included but {pcp_path} absent")
-                continue
-            if not included:
-                if os.path.isfile(pcp_path):
+            unit_table = os.path.join(pcps_root, gene, subdir, "all_pcps.csv.gz")
+            if not os.path.isfile(unit_table):
+                if included:
                     diffs.append(
-                        f"{cutoff}/{clade}: recorded included=False, yet "
-                        f"{pcp_path} was published -- the skip was recorded but "
-                        f"not performed"
+                        f"{cutoff}/{clade}: included but {unit_table} absent"
                     )
                 continue
-            if strain_dates is None:
-                continue
-            pcps = pd.read_csv(pcp_path)
+            table = _unit_pcp_cache.get((subdir, gene))
+            if table is None:
+                table = pd.read_csv(
+                    unit_table, usecols=["clade", "child_name"]
+                )
+                _unit_pcp_cache[(subdir, gene)] = table
+            if not included and (table["clade"] == clade).any():
+                diffs.append(
+                    f"{cutoff}/{clade}: recorded included=False, yet "
+                    f"{int((table['clade'] == clade).sum())} of its rows were "
+                    f"published in {unit_table} -- the skip was recorded but "
+                    f"not performed"
+                )
+
+    # The collection-date leak check, once per (cutoff, gene) rather than once
+    # per (cutoff, clade, gene): #169 left one table per unit, so sweeping it
+    # whole covers every clade including any the roster failed to mention.
+    if strain_dates is not None:
+        for (subdir, gene), table in sorted(_unit_pcp_cache.items()):
+            cutoff = subdir[len("upto_"):] if subdir.startswith("upto_") else subdir
             bound = pd.Timestamp(cutoff)
-            for name in pcps["child_name"]:
+            for name, clade in zip(table["child_name"], table["clade"]):
                 date = strain_dates.get(name)
                 if date is not None and date > bound:
                     n_late += 1
@@ -1797,7 +1840,7 @@ def validate_cutoff_pcps(output_dir):
                             f"{cutoff}/{clade}/{gene}: PCP child {name!r} was "
                             f"collected {date.date()}, after the cutoff"
                         )
-            n_checked_pcps += len(pcps)
+            n_checked_pcps += len(table)
 
     # Independent recomputation of the predicted-date filter over what was actually
     # published. Reads the bound from the roster, so it cannot drift from the
@@ -2179,26 +2222,26 @@ def validate_cutoff_pcps(output_dir):
 
 
 def validate_whole_pcps(output_dir):
-    """The whole-tree PCP table against the per-clade aggregate (#169, step 2).
+    """Each unit has one PCP table, and the per-clade tier is gone (#169).
 
-    Two assertions. ``child_name`` is unique within a unit's table -- that is
-    branch identity, and it is the property the per-clade tier cannot have,
-    since a branch above a clade founder belongs to every clade below it and
-    was emitted once per clade. And the two tables agree as multisets of
-    ``(clade, parent, child)``, which says the whole-tree extraction finds the
-    same branches and labels them the same way, not merely the same number.
+    Three things are asserted, and they are the ones step 5 can break:
 
-    Node names are deliberately **not** compared: each extraction numbers its
-    own nodes, so ``parent_name``/``child_name`` differ between the two tables
-    by construction. That is the reason the comparison is on sequence content.
+    * ``all_pcps.csv.gz`` exists per (unit, gene), carries a ``clade`` column,
+      and has a unique ``child_name``.  Uniqueness is criterion 1 and the
+      property the withheld set is projected onto -- a repeated name means one
+      name standing for two branches, and a row-level holdout cannot separate
+      them.
+    * No ``{clade}_pcps.csv.gz``, ``{clade}_pcps_dasm_ready.csv.gz`` or
+      ``{clade}_filtered_branches.csv`` survives anywhere under ``pcps/``.
+    * ``all_pcps_dasm_ready.csv.gz`` and ``pcp_curation_report.txt`` do exist
+      for every unit.  Retiring the per-clade tier must not take the training
+      input or the QC report with it, and those two are what downstream reads.
 
-    **On the test data this is an equivalence check, not a demonstration of
-    the duplication fix.** The tree is small enough that every shared backbone
-    branch is dropped as ``identical_slice`` before it can be duplicated, so
-    the aggregate has no repeated ``child_name`` to remove and the two tables
-    are expected to match exactly. The summary says so when that is the case,
-    because green ticks here would otherwise read as evidence for a fix only a
-    production run can show.
+    **The duplication numbers are reported, not asserted.** This tree is small
+    enough that every shared backbone branch is dropped as ``identical_slice``
+    before it can be duplicated, so cross-clade pairs and in-clade repeats are
+    expected to be zero here and say nothing about the fix.  On the public
+    tree they are 5,559 and 291,201; see ``measure_pcp_duplication.py``.
     """
     import pandas as pd
 
@@ -2207,8 +2250,22 @@ def validate_whole_pcps(output_dir):
     if not os.path.isdir(pcp_root):
         return [], ""
 
+    retired = ("_pcps.csv.gz", "_pcps_dasm_ready.csv.gz",
+               "_filtered_branches.csv")
+    leftovers = [
+        os.path.relpath(os.path.join(dirpath, name), pcp_root)
+        for dirpath, _, names in os.walk(pcp_root)
+        for name in names
+        if name.endswith(retired) and not name.startswith("all_")
+    ]
+    if leftovers:
+        differences.append(
+            f"per-clade PCP files still present under pcps/: "
+            f"{len(leftovers)} file(s), e.g. {sorted(leftovers)[:3]}"
+        )
+
     checked = 0
-    dup_agg = xclade = repeated = 0
+    xclade = repeated = 0
     for gene in sorted(os.listdir(pcp_root)):
         gdir = os.path.join(pcp_root, gene)
         if not os.path.isdir(gdir):
@@ -2218,66 +2275,47 @@ def validate_whole_pcps(output_dir):
             if u.startswith("upto_") and os.path.isdir(os.path.join(gdir, u))
         )
         for unit in units:
-            whole = os.path.join(gdir, unit, "whole", "pcps.csv.gz")
-            agg = os.path.join(gdir, unit, "all_pcps.csv.gz")
-            if not os.path.exists(whole):
-                differences.append(f"{gene}/{unit or 'full tree'}: no whole/pcps.csv.gz")
+            label = f"{gene}/{unit or 'full tree'}"
+            table = os.path.join(gdir, unit, "all_pcps.csv.gz")
+            if not os.path.exists(table):
+                differences.append(f"{label}: no all_pcps.csv.gz")
                 continue
-            if not os.path.exists(agg):
-                continue
-            w = pd.read_csv(whole)
-            a = pd.read_csv(agg)
+            for needed in ("all_pcps_dasm_ready.csv.gz",
+                           "pcp_curation_report.txt"):
+                if not os.path.exists(os.path.join(gdir, unit, needed)):
+                    differences.append(f"{label}: no {needed}")
+
+            table_df = pd.read_csv(table)
             checked += 1
 
-            if "clade" not in w.columns:
+            if "clade" not in table_df.columns:
                 differences.append(
-                    f"{gene}/{unit or 'full tree'}: whole/pcps.csv.gz has no "
-                    f"clade column; extract_mutations_from_pcps would read "
-                    f"every row as 'unknown'"
+                    f"{label}: all_pcps.csv.gz has no clade column"
                 )
                 continue
 
-            n_dup = int(w["child_name"].duplicated().sum())
+            n_dup = int(table_df["child_name"].duplicated().sum())
             if n_dup:
                 differences.append(
-                    f"{gene}/{unit or 'full tree'}: {n_dup} duplicate "
-                    f"child_name(s) in whole/pcps.csv.gz; a branch must appear "
-                    f"once per unit"
+                    f"{label}: {n_dup} duplicate child_name(s); a branch must "
+                    f"appear once per unit"
                 )
 
-            key = ["clade", "parent", "child"]
-            wc = collections.Counter(map(tuple, w[key].values))
-            ac = collections.Counter(map(tuple, a[key].values))
-            if wc != ac:
-                differences.append(
-                    f"{gene}/{unit or 'full tree'}: whole and per-clade tables "
-                    f"disagree on (clade, parent, child): "
-                    f"{sum((wc - ac).values())} whole-only, "
-                    f"{sum((ac - wc).values())} aggregate-only"
-                )
-
-            dup_agg += int(a["child_name"].duplicated().sum())
-            pair = w.groupby(["parent_name", "child_name"])["clade"].nunique()
+            pair = table_df.groupby(["parent_name", "child_name"])[
+                "clade"
+            ].nunique()
             xclade += int((pair > 1).sum())
-            grp = w.groupby(key).size()
+            grp = table_df.groupby(["clade", "parent", "child"]).size()
             repeated += int((grp - 1)[grp > 1].sum())
 
     if not checked:
         return differences, ""
-    vacuous = (dup_agg == 0 and xclade == 0 and repeated == 0)
     summary = (
         f"{checked} (unit, gene) table(s); child_name unique in every one; "
-        f"(clade, parent, child) multisets match the per-clade aggregate; "
-        f"{dup_agg} duplicate child_name(s) in the aggregate, {xclade} "
-        f"cross-clade pair(s), {repeated} repeated in-clade row(s)"
+        f"per-clade tier absent; dasm-ready and curation report present; "
+        f"{xclade} cross-clade pair(s), {repeated} repeated in-clade row(s) "
+        f"(both expected to be 0 on this tree)"
     )
-    if vacuous:
-        summary += (
-            " -- VACUOUS as a duplication check: this tree has nothing to "
-            "deduplicate, so the two tables would match identically without "
-            "the fix (see #169 criteria 1, 3, 4, 5, measurable only on a "
-            "production tree)"
-        )
     return differences, summary
 
 

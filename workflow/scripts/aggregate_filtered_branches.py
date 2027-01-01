@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Aggregate per-clade filtered branch IDs and create curation report."""
+"""Collect one unit's filtered branch IDs and write its curation report.
+
+Since #169 the input is a single whole-tree file carrying its own ``clade``
+column, not a list of per-clade files named after their clade.  A list is
+still accepted so the script keeps working on older outputs.
+"""
 
 import os
 import pandas as pd
@@ -30,17 +35,30 @@ def main():
     curated_df = pd.read_csv(curated_pcps_file)
     total_curated = len(curated_df)
 
-    # Aggregate filtered branches across clades
+    # Collect filtered branches. One whole-tree file carries its own `clade`
+    # column; a list of per-clade files takes the clade from each filename.
+    paths = (
+        [filtered_branch_files]
+        if isinstance(filtered_branch_files, str)
+        else list(filtered_branch_files)
+    )
     filtered_dfs = []
     total_filtered = 0
-    for f in filtered_branch_files:
-        clade = os.path.basename(f).replace("_filtered_branches.csv", "")
+    for f in paths:
         df = pd.read_csv(f)
         total_filtered += len(df)
+        if "clade" not in df.columns:
+            df["clade"] = os.path.basename(f).replace(
+                "_filtered_branches.csv", ""
+            )
         if len(df) > 0:
-            df["clade"] = clade
             filtered_dfs.append(df)
-            log(f"  {clade}: {len(df)} filtered branches")
+    for clade, n in (
+        pd.concat(filtered_dfs)["clade"].value_counts().sort_index().items()
+        if filtered_dfs
+        else []
+    ):
+        log(f"  {clade}: {n} filtered branches")
 
     # `total_raw` equals (kept + filtered) since both come from the same
     # extraction step. With the v2 fused extraction step there is no separate
