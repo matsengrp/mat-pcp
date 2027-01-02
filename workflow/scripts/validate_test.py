@@ -10,6 +10,21 @@ import re
 import sys
 from pathlib import Path
 
+def clade_code(label):
+    """The bare Nextstrain code in a clade label, or None.
+
+    ``matUtils extract -C`` spells a clade as ``20H (Beta)`` while
+    ``clade_founder_nts.csv`` holds ``20H``; on the production tree 49 of 58
+    labels carry a suffix and only 9 match a founder code exactly. Comparing
+    the raw field against a founder code therefore skips most of the roster,
+    which is how the root check below was silently covering 9 of 56 clades --
+    and the test fixture's clades are all bare, so CI could not show it.
+    Normalize through here rather than restating the pattern.
+    """
+    m = re.match(r"^([0-9]{2}[A-Z])( |$)", str(label))
+    return m.group(1) if m else None
+
+
 # Cross-version integrity sentinel for the gene-sliced 19A spike founder.
 # 19A spike is byte-stable across SARS-CoV-2 mat-pcp cutoff dates because the
 # Wuhan-Hu-1 reference founder for clade 19A doesn't change between runs.
@@ -2365,8 +2380,9 @@ def validate_whole_pcps(output_dir):
             if os.path.exists(clades_tsv) and unit in founder_clades:
                 roots = pd.read_csv(clades_tsv, sep="\t")
                 by_child = dict(zip(table_df["child_name"], table_df["clade"]))
-                for clade, node in zip(roots["clade"], roots["root_id"]):
-                    if clade not in founder_clades[unit]:
+                for raw_clade, node in zip(roots["clade"], roots["root_id"]):
+                    clade = clade_code(raw_clade)
+                    if clade is None or clade not in founder_clades[unit]:
                         continue
                     if node in by_child:
                         root_checks += 1
@@ -2466,9 +2482,9 @@ def validate_whole_unit_trees(output_dir):
             for line in fh:
                 parts = line.rstrip("\n").split("\t")
                 if len(parts) >= 2 and parts[1]:
-                    m = re.match(r"^([0-9]{2}[A-Z])( |$)", parts[0])
-                    if m:
-                        annotated.add(m.group(1))
+                    code = clade_code(parts[0])
+                    if code:
+                        annotated.add(code)
         unrooted = roster - annotated
         if unrooted:
             differences.append(
