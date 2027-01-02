@@ -9,11 +9,12 @@ fused into one pass so no `_pcps_raw.csv` intermediate is needed.
 
 Outputs:
   pcps              CSV of curated PCPs (no identical parent/child within slice).
-  filtered_branches CSV with a single `child_name` column listing branches that
+  filtered_branches CSV listing branches that
                     were dropped because the slice was identical.
 """
 
 import os
+import re
 from collections import defaultdict
 from importlib import util as importlib_util
 from time import time
@@ -69,8 +70,23 @@ max_reversions_to_founder = snakemake.params.get("max_reversions_to_clade_founde
 # configured" and silently fall back to the GTF for a PCP-only gene.
 pcp_gene_cds_blocks = snakemake.params.pcp_gene_cds_blocks
 
+# ``pcp_gene_nt`` restates each gene's CDS length so the Snakefile can size
+# ``mem_mb`` at DAG time, before the GTF exists as a file. Read from the config
+# rather than a param so every rule running this script checks it without
+# threading a declaration through each one. Absent: this is not that config, so
+# skip the check rather than invent a length.
+expected_gene_nt = (snakemake.config.get("pcp_gene_nt") or {}).get(gene)
+
 # Clade founder sequence (optional, for filtering reversions to clade founder)
 clade_founder_fasta = snakemake.input.get("clade_founder_fasta", None)
+
+# Founder nt per (clade, site) for *every* clade at once (#169). Present only
+# on the whole-tree path, where one extraction spans many clades and a single
+# founder sequence is no longer meaningful. It is the same data as the 56
+# per-clade FASTAs -- each clade's rows, ordered by site, reproduce its
+# `clade_founders/{clade}.fa` byte for byte -- reached through one input
+# instead of a {clade: path} map.
+clade_founder_nts = snakemake.input.get("clade_founder_nts", None)
 
 
 def log(msg):
@@ -94,6 +110,35 @@ def load_founder_sequence(founder_fasta):
     if founder_fasta is None:
         return None
     return load_reference_from_fasta(founder_fasta)
+
+
+# A Nextstrain clade code, optionally followed by a name: ``21J`` or
+# ``21J (Delta)``. The same pattern excludes the pango lineages that share the
+# annotation list, so which slot holds which does not have to be assumed.
+NEXTSTRAIN_CLADE = re.compile(r"^([0-9]{2}[A-Z])( |$)")
+
+
+def load_founders_by_clade(csv_path, genome_length):
+    """``{clade: founder sequence}`` from ``clade_founder_nts.csv``.
+
+    Sites are 1-based and contiguous over the genome for every clade, which is
+    asserted rather than assumed: a gap would silently shift every site after
+    it, and the reversion check indexes the sequence positionally.
+    """
+    df = pd.read_csv(csv_path, usecols=["clade", "site", "nt"])
+    founders = {}
+    for clade, sub in df.groupby("clade", sort=True):
+        sub = sub.sort_values("site")
+        sites = sub["site"].tolist()
+        if sites != list(range(1, genome_length + 1)):
+            raise ValueError(
+                f"{csv_path}: clade {clade!r} covers {len(sites)} site(s) "
+                f"spanning {sites[0]}..{sites[-1]}, not 1..{genome_length} "
+                f"contiguously. The founder is indexed positionally, so a gap "
+                f"would shift every site after it."
+            )
+        founders[str(clade)] = "".join(sub["nt"].astype(str))
+    return founders
 
 
 def apply_muts(sequence, muts):
@@ -131,6 +176,7 @@ class PCPHelper:
         max_reversions=1,
         max_reversions_to_founder=1,
         founder_seq=None,
+        founders_by_clade=None,
     ):
         log(f"Loading tree from {tree_path}")
         self.tree = bte.MATree(tree_path)
@@ -142,6 +188,10 @@ class PCPHelper:
         self.n_int_nodes = len(self.int_nodes)
         self.ref_seq = load_reference_from_fasta(fasta_path)
         self.founder_seq = founder_seq
+        self.founders_by_clade = founders_by_clade
+        self.clade_by_node = (
+            self._resolve_clades() if founders_by_clade is not None else None
+        )
         self.max_nt_mutations = max_nt_mutations
         self.max_reversions = max_reversions
         self.max_reversions_to_founder = max_reversions_to_founder
@@ -157,8 +207,68 @@ class PCPHelper:
         log(f"Tree has {self.n_nodes} total nodes, {self.n_int_nodes} internal nodes")
         if founder_seq:
             log(f"Clade founder sequence loaded ({len(founder_seq)} bp)")
+        if self.clade_by_node is not None:
+            labelled = len(set(self.clade_by_node.values()))
+            log(f"Resolved {labelled} clade(s) over {len(self.clade_by_node)} nodes")
 
-    def failure_reason(self, nt_muts, codon_muts):
+    def _resolve_clades(self):
+        """``{node id: clade}`` -- each node takes its nearest annotated ancestor.
+
+        The MAT carries its own clade annotations and ``bte`` exposes them per
+        node as ``[nextstrain_clade, pango_lineage]``, empty where the node is
+        not a clade root. Taking them from the tree object the PCPs come from
+        is what makes the labels and the node names the same extraction's:
+        node names do not survive a re-extraction, so a clade table built by a
+        separate ``matUtils`` call could name nodes this tree does not have.
+
+        The published ``mat/whole/{cut_dir}clades.tsv`` is the same information
+        for consumers that do not load the tree, and the two agree.
+
+        A Nextstrain clade is spelled inconsistently between extractions
+        (``21J (Delta)`` in one place, ``21J`` in another), so the code is
+        matched and whatever follows it dropped.
+
+        **Only a clade the founder table knows is accepted**, and that is what
+        makes this agree with the per-clade path rather than merely resemble
+        it. The tree is annotated with every clade it carries, including ones
+        ``max_clades`` or ``clades_to_exclude`` left out of the roster, while
+        the per-clade extraction labels a branch by the subtree it came from --
+        so a branch under an off-roster clade is that clade's here and its
+        nearest roster ancestor's there. Taking the nearest ancestor *with a
+        founder* reproduces the per-clade label exactly, and it is also the
+        only way the reversion check is guaranteed a founder to run against:
+        ``founders_by_clade.get`` on an off-roster clade would return ``None``
+        and drop the check without saying so.
+
+        A node above every accepted annotation keeps ``""``. On a real tree the
+        reference clade annotates the root, so that case does not arise; it is
+        checked rather than assumed.
+        """
+        known = set(self.founders_by_clade or ())
+        clade_by_node = {}
+        stack = [(self.nodes[0], "")]
+        while stack:
+            node, inherited = stack.pop()
+            own = ""
+            for label in getattr(node, "annotations", None) or []:
+                m = NEXTSTRAIN_CLADE.match(str(label or ""))
+                if m and m.group(1) in known:
+                    own = m.group(1)
+                    break
+            clade = own or inherited
+            clade_by_node[node.id] = clade
+            for child in node.children:
+                stack.append((child, clade))
+        unlabelled = sum(1 for c in clade_by_node.values() if not c)
+        if unlabelled:
+            log(
+                f"WARNING: {unlabelled} node(s) sit above every roster clade "
+                f"and have no founder; their branches skip the "
+                f"reversions-to-clade-founder filter"
+            )
+        return clade_by_node
+
+    def failure_reason(self, nt_muts, codon_muts, founder_seq=None):
         """Name the QC limit this branch fails, or ``None`` if it passes.
 
         Quality filters are applied to CODING mutations only, to align with
@@ -192,10 +302,15 @@ class PCPHelper:
         if n_reversions > self.max_reversions:
             return "max_reversions_to_ref"
 
-        # Too many reversions to clade founder (CODING only)
-        if self.founder_seq is not None:
+        # Too many reversions to clade founder (CODING only). On the
+        # whole-tree path the founder differs per branch, so it is passed in;
+        # on the per-clade path there is one for the whole tree and the
+        # default picks it up.
+        if founder_seq is None:
+            founder_seq = self.founder_seq
+        if founder_seq is not None:
             n_reversions_to_founder = sum(
-                self.founder_seq[int(mut[1:-1]) - 1] == mut[-1]
+                founder_seq[int(mut[1:-1]) - 1] == mut[-1]
                 for mut in coding_nt_muts
             )
             if n_reversions_to_founder > self.max_reversions_to_founder:
@@ -222,12 +337,20 @@ class PCPHelper:
             self.qc_hist[
                 sum(1 for m in nt_muts if int(m[1:-1]) in self.coding_sites)
             ] += 1
-            reason = self.failure_reason(nt_muts, codon_muts)
+            # A branch belongs to the clade of its *child*, which is how the
+            # counts chain already assigns one (`build_count_table`'s
+            # `from_founder` filter keys on the child's founder codon).
+            clade = "" if self.clade_by_node is None else self.clade_by_node[node.id]
+            founder_seq = (
+                None if self.founders_by_clade is None
+                else self.founders_by_clade.get(clade)
+            )
+            reason = self.failure_reason(nt_muts, codon_muts, founder_seq)
             if reason is not None:
                 self.qc_drops[reason] += 1
                 continue
             n_filtered += 1
-            pcps[2].append((node.id, nt_muts))
+            pcps[2].append((node.id, nt_muts, clade))
         return n_filtered, pcps
 
     def count_mutations_on_tree(self):
@@ -273,9 +396,19 @@ class PCPHelper:
                 return seq
             return sequences.slice_cds(seq, cds_blocks)
 
+        # The whole-tree table carries ``clade`` itself, in the leading
+        # position ``aggregate_clade_pcps`` puts it when it adds one from the
+        # filename. It must be written here rather than added downstream:
+        # one extraction spans every clade, so there is no filename to read it
+        # off, and ``extract_mutations_from_pcps`` falls back to ``"unknown"``
+        # without complaint when the column is absent.
+        with_clade = self.clade_by_node is not None
         cols = ["parent_name", "child_name", "parent", "child", "branch_length"]
+        if with_clade:
+            cols = ["clade"] + cols
         rows = (
-            (
+            ((clade,) if with_clade else ())
+            + (
                 p_id,
                 c_id,
                 slice_seq(p_seq),
@@ -283,7 +416,7 @@ class PCPHelper:
                 len(c_muts),
             )
             for (p_id, p_seq, child_entries) in pcps
-            for c_id, c_muts in child_entries
+            for c_id, c_muts, clade in child_entries
         )
         return DF(rows, columns=cols)
 
@@ -310,7 +443,13 @@ class PCPHelper:
         # see a single curated output and no `_pcps_raw.csv` intermediate.
         identical_mask = pcp_df["parent"] == pcp_df["child"]
         n_identical = int(identical_mask.sum())
-        filtered_df = pcp_df.loc[identical_mask, ["child_name"]].reset_index(drop=True)
+        # Carry the clade when there is one, so a whole-tree extraction can
+        # still produce the per-clade breakdown in ``pcp_curation_report.txt``
+        # that ``aggregate_filtered_branches`` used to get from the file names.
+        filtered_cols = ["child_name"]
+        if "clade" in pcp_df.columns:
+            filtered_cols.append("clade")
+        filtered_df = pcp_df.loc[identical_mask, filtered_cols].reset_index(drop=True)
         pcp_df = pcp_df.loc[~identical_mask].reset_index(drop=True)
         log(f"  identical: {n_identical}")
         log(f"Final PCPs: {len(pcp_df)} (dropped {n_identical} identical)")
@@ -369,14 +508,39 @@ def main():
     )
     log(f"Gene {gene}: CDS blocks {cds_blocks}")
 
+    # The memory this job was scheduled with was computed from
+    # ``pcp_gene_nt[gene]``, which the Snakefile had to take on trust. Check it
+    # against the blocks actually resolved, here rather than after the MAT load
+    # so a drifted table costs seconds. A silent disagreement would mis-size
+    # every extraction of this gene, and under a ``--resources mem_mb`` budget
+    # that means running too many at once.
+    resolved_gene_nt = sum(end - start + 1 for start, end in cds_blocks)
+    if expected_gene_nt is not None and resolved_gene_nt != expected_gene_nt:
+        raise ValueError(
+            f"config 'pcp_gene_nt' says {gene} is {expected_gene_nt} nt, but "
+            f"its resolved CDS blocks {cds_blocks} total {resolved_gene_nt}. "
+            f"Update 'pcp_gene_nt' to match; it sizes this rule's mem_mb."
+        )
+    log(f"Gene {gene}: {resolved_gene_nt} nt")
+
     log(f"Max mutations: {max_nt_mutations}")
     log(f"Max reversions to ref: {max_reversions}")
     log(f"Max reversions to founder: {max_reversions_to_founder}")
 
-    # Load clade founder sequence if provided
+    # One founder for the whole tree (per-clade path), or one per clade
+    # (whole-tree path). Exactly one of the two inputs is declared.
     founder_seq = load_founder_sequence(clade_founder_fasta)
     if clade_founder_fasta:
         log(f"Loaded clade founder from {clade_founder_fasta}")
+    founders_by_clade = None
+    if clade_founder_nts:
+        founders_by_clade = load_founders_by_clade(
+            clade_founder_nts, len(load_reference_from_fasta(fasta_path))
+        )
+        log(
+            f"Loaded {len(founders_by_clade)} clade founder(s) from "
+            f"{clade_founder_nts}"
+        )
 
     helper = PCPHelper(
         tree_path,
@@ -387,6 +551,7 @@ def main():
         max_reversions=max_reversions,
         max_reversions_to_founder=max_reversions_to_founder,
         founder_seq=founder_seq,
+        founders_by_clade=founders_by_clade,
     )
 
     helper.make_and_write_pcps(

@@ -189,12 +189,37 @@ def _strip_csv_gz(filename):
     return os.path.splitext(filename)[0]
 
 
+def _dasm_ready_content_md5(path):
+    """md5 of a dasm-ready table with the node-name columns dropped.
+
+    See ``validate_test.py::DASM_READY_ALL_SENTINEL_MD5``. Reproduce with::
+
+        import pandas as pd, hashlib, io
+        d = pd.read_csv(path).drop(columns=["parent_name", "child_name"])
+        buf = io.StringIO()
+        d.to_csv(buf, index=False, lineterminator="\n")
+        hashlib.md5(buf.getvalue().encode()).hexdigest()
+    """
+    import io
+
+    frame = pd.read_csv(path)
+    frame = frame.drop(
+        columns=[c for c in ("parent_name", "child_name") if c in frame.columns]
+    )
+    buf = io.StringIO()
+    frame.to_csv(buf, index=False, lineterminator="\n")
+    return hashlib.md5(buf.getvalue().encode()).hexdigest()
+
+
 def summarize_dasm_ready_pcps(pcps_dir):
     """Summarize the DASM-ready PCP outputs (#80).
 
-    Records md5s for the aggregate and any per-clade dasm_ready files, plus
-    a quick check on the ``in_train`` column. Asserts are deferred to
-    ``validate_test.py``.
+    Records md5s for the aggregate plus a quick check on the ``in_train``
+    column. Asserts are deferred to ``validate_test.py``. Two md5s: the raw
+    decompressed stream, a tripwire for any change at all, and a
+    node-name-independent content hash, which is what the cross-implementation
+    sentinel pins. The per-clade tier was retired in v14 (#169); the listing
+    below stays so a reappearing file is reported rather than ignored.
 
     Since #134 these are ``.csv.gz``, and the md5s are over the decompressed
     stream -- see ``_decompressed_md5``.
@@ -228,6 +253,15 @@ def summarize_dasm_ready_pcps(pcps_dir):
             "n_train": n_train,
             "n_val": n_val,
             "checksum": _decompressed_md5(aggregate),
+            # Node-name-independent content hash, which is what the
+            # cross-implementation sentinel pins (#169). ``parent_name`` and
+            # ``child_name`` are an artefact of which extraction numbered the
+            # nodes -- the whole-tree pass numbers them differently from the
+            # retired per-clade one -- while the claim being checked is about
+            # filters 1-5 and the train/val RNG, which touch neither column.
+            # Row order is *not* canonicalised: it is part of the claim,
+            # because the train/val split is positional.
+            "content_checksum": _dasm_ready_content_md5(aggregate),
         },
         "per_clade_files": per_clade_files,
         "per_clade_checksums": {

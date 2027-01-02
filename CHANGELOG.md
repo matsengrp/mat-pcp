@@ -18,6 +18,145 @@ This file tracks changes to the mat-pcp pipeline outputs and schema that affect 
 
 ## Versions
 
+### v14 (in progress)
+
+**The reason for the bump is that PCPs are extracted from one tree per
+cutoff instead of one tree per clade.** This is
+[#169](https://github.com/matsengrp/mat-pcp/issues/169). Two things follow
+from it, and neither is reachable while the corpus is assembled from 56
+per-clade extractions.
+
+A branch shared by several clades was emitted once per clade, so the corpus
+counted it more than once. On the public tree's S gene that is 5,596
+(parent, child) pairs carried on 96,773 rows. A whole-tree extraction emits
+each branch once by construction.
+
+The holdout also becomes computable. Branches are withheld by projecting a
+globally defined set into each cutoff tree by descendant leaf set (#162);
+inside a clade subtree the leaves that separate two backbone branches belong
+to *other* clades and were excluded, so the projection cannot tell them
+apart. In a whole-cutoff tree it can.
+
+#### One tree per unit (#169, step 1)
+
+New outputs `mat/whole/{arm_dir}{cut_dir}samples.txt`, `tree.pb` and
+`clades.tsv`: one subtree per unit holding every clade at once, plus the
+clade roots in that tree's own node namespace. These sit **beside** the
+per-clade subtrees rather than replacing them -- the counting chain still
+reads `mat/clades/{cut_dir}{clade}_tree.pb` -- and a cutoff at or past the
+tree's last leaf reproduces the full tree's three files byte-for-byte.
+
+`clades.tsv` comes from a second `matUtils` call against the written
+`tree.pb`, because `matUtils extract -C` ignores `-s` and would otherwise
+report the input tree's annotations in the input tree's namespace. For the
+same reason nothing downstream may re-extract: `-s -t` and `-s -o` do not
+agree on node names for one sample list.
+
+#### One PCP extraction per unit (#169, step 2)
+
+New output `pcps/{gene}/{arm_dir}{cut_dir}whole/pcps.csv.gz`, with
+`whole/filtered_branches.csv` beside it: the unit's PCPs from its whole
+tree, where a branch appears once rather than once per clade containing
+it. Written **beside** the per-clade tier for now; step 5 retires that
+tier and makes this the unit's table.
+
+It carries `clade` itself, in `all_pcps.csv.gz`'s leading position,
+because one extraction spans every clade and there is no filename to
+read it off. A branch takes its child node's clade, resolved to the
+nearest ancestor annotated with a **roster** clade -- which is what
+makes the label agree with the per-clade path's and what guarantees the
+`max_reversions_to_clade_founder` filter a founder. `parent_name` and
+`child_name` are not comparable with the per-clade tables': each
+extraction numbers its own nodes.
+
+`pcp_from_tree.py` gained an optional `clade_founder_nts` input, the
+per-clade founder FASTAs in one file. The per-clade path is unchanged:
+all 120 of the test config's per-clade PCP files are byte-identical
+across the change.
+
+Remaining entries are filled in as the work lands.
+
+
+#### Duplication measured on production (#169)
+
+`workflow/scripts/measure_pcp_duplication.py` reports criteria 1, 3, 4 and 5
+for one unit and gene by differencing a whole-tree PCP table against the
+per-clade aggregate it replaces. Standalone, like `verify_withholding.py`.
+
+On `public_2026-08-06_v13`, gene S, full tree: duplicate copies are **263 rows
+of 771,940 (0.034%)**, not the 0.9% the issue forecast. Re-resolved stems add
+45 rows, so the net is -218 (-0.03%); at `upto_2023-01-01` the net is +26.
+`child_name` is unique in both whole-tree tables. All 53,181 repeated names in
+the v13 corpus are namespace collisions -- none shares a `(parent, child)`
+pair -- so repeated names measure the per-clade renumbering, not duplication.
+Cross-clade pairs survive nearly intact in *number* (5,559 against 5,596), so
+most are convergence -- but their *breadth* collapses, the widest going from
+36 clades to 7, which is where the duplication sat: backbone branches
+re-extracted into every clade subtree. Within-clade recurrence is preserved
+at 291,201 rows.
+
+
+#### `extract_pcps_whole` asks for memory per gene (#169, criterion 8)
+
+New config key `pcp_gene_nt`: each PCP gene's CDS length in nucleotides, summed
+over its blocks. It restates what the GTF and `pcp_gene_cds_blocks` already
+determine, because the Snakefile needs the length at DAG time to size `mem_mb`
+and the GTF is a rule output that may not exist yet. `pcp_from_tree.py`
+re-derives the length from the blocks it resolves and raises on a mismatch, so
+the two cannot drift silently, and the Snakefile requires an entry for every
+gene in `pcp_genes`.
+
+Peak memory is linear in both the tree's size and the gene's length -- the MAT
+load scales with the `.pb` and is gene-blind, the PCP frame holds two copies of
+the gene per branch. Fitting v13's 192 per-clade benchmarks gives
+`slope(gene) = 70.6 + 0.0104 * gene_nt` MB of peak per MB of `.pb`, which
+reproduces each gene's own fitted slope to within 0.5%. The declaration is that
+times 1.3, which leaves 16% above the one whole-tree point measured directly
+(S on the full tree, 90.9 GB where the model says 81.1). The full tree now asks
+~199 GB for ORF1a and ~70 GB for E, against a single gene-blind 300x that asked
+226 GB for both; worst-case concurrent footprint under the documented
+`--resources mem_mb=600000` falls from 2 lanes of everything to 2 ORF1a lanes
+at 397 GB, with 8 lanes for E.
+
+This changes scheduling, not outputs.
+
+#### One PCP table per unit; the per-clade tier is retired (#169, step 5)
+
+`extract_pcps_whole` now writes `pcps/{gene}/{cut_dir}all_pcps.csv.gz` directly
+instead of a `whole/` subdirectory, and eight rules are gone:
+`extract_pcps_by_clade`, `aggregate_clade_pcps`, `curate_pcps_for_dasm`,
+`dasm_ready_pcps_all_clades` and each one's `_upto` twin. The two
+`aggregate_filtered_branches` rules merged into one `curation_report` on the
+`{arm_dir}{cut_dir}` prefix. Four `ruleorder` directives went with them: they
+existed only to stop `all_pcps.csv.gz` matching a `{clade}` pattern, and there
+is no `{clade}` PCP rule left to collide with.
+
+`{clade}_pcps.csv.gz`, `{clade}_pcps_dasm_ready.csv.gz` and
+`{clade}_filtered_branches.csv` are no longer produced -- about 7,200 files and
+15 GB per tree, which nothing read. Every unit keeps
+`all_pcps_dasm_ready.csv.gz`, which is what downstream training consumes, and
+`pcp_curation_report.txt`. The report keeps its per-clade breakdown because
+`pcp_from_tree.py` now writes a `clade` column beside `child_name` in
+`filtered_branches.csv`; it used to read the clade off each per-clade filename.
+
+`validate_pcp_vs_counts` is deliberately unwired rather than rewired. It
+compares PCP-derived amino-acid counts against per-clade `aamut_fitness`
+tables, and the two sides are now computed on different branch sets, so
+"rewired" has no defined target. `extract_mutations_from_pcps` drops out with
+it, being its only consumer.
+
+**`DASM_READY_ALL_SENTINEL_MD5` moved, for the first time, and the reason is
+recorded at its declaration.** The whole-tree extraction numbers its own nodes,
+so `parent_name`/`child_name` changed. That was verified rather than assumed:
+the pre-#169 pipeline was rebuilt at commit `0094d68` and compared column by
+column. `clade`, `parent`, `child`, `branch_length` and `in_train` are
+identical, the same row is held out, row order is unchanged, and the old build
+reproduces the old value `5e538bd088e676b485a11a04745221e9` exactly. The
+sentinel now pins `content_checksum`, the decompressed stream with the two name
+columns dropped, so it survives a renumbering instead of breaking on one. Its
+claim is unchanged -- filters 1-5 plus the train/val RNG match `dasm2
+preprocess` -- and a negative test confirms it still fails when one `in_train`
+value is flipped.
 ### v13
 
 **The reason for the bump is that a date cutoff is now a self-contained

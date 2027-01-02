@@ -106,7 +106,7 @@ pixi run snakemake -j 4 --use-conda --configfile config/config.yaml \
 |-------|-------------|-------------|
 | 1. Input & Reference | Filter metadata, link inputs, fetch reference genome and annotations | `filtered_metadata.tsv.gz`, `ref.fa`, `coding_sites.csv` |
 | 1b. Node Dating & Sliding Windows | Date every node with chronumental (QC-gated), then bucket branch mutations into sliding time windows over the full dated tree and compute per-window expected counts + `delta_fitness_ratio` (EPIC [#115](https://github.com/matsengrp/mat-pcp/issues/115)) | `mat/node_dates.tsv`, `windows/subtree_counts.csv`, `windows/fitness_trajectory.csv` |
-| 2. Clade Processing & PCPs | Identify clades, extract clade subtrees, and emit curated PCPs in one pass (identical-slice branches are dropped during extraction), fanned over each protein in `pcp_genes`. DASM-training-ready siblings are emitted alongside. | `clade_counts.csv`, `clades/{clade}_tree.pb`, `pcps/{gene}/{clade}_pcps.csv.gz`, `pcps/{gene}/all_pcps.csv.gz`, `pcps/{gene}/{clade}_pcps_dasm_ready.csv.gz`, `pcps/{gene}/all_pcps_dasm_ready.csv.gz`, `pcps/{gene}/pcp_curation_report.txt` |
+| 2. Clade Processing & PCPs | Identify clades and extract clade subtrees for the counting chain; separately extract one whole tree per unit and emit its curated PCPs in one pass (identical-slice branches are dropped during extraction), fanned over each protein in `pcp_genes`. DASM-training-ready siblings are emitted alongside. | `clade_counts.csv`, `clades/{clade}_tree.pb`, `mat/whole/tree.pb`, `pcps/{gene}/all_pcps.csv.gz`, `pcps/{gene}/all_pcps_dasm_ready.csv.gz`, `pcps/{gene}/pcp_curation_report.txt` |
 | 3a. Clade Founders | Download and process clade founder sequences (whole-genome + one gene-sliced founder per protein in `pcp_genes`) | `clade_founders/{clade}.fa`, `clade_founders/{gene}/{clade}.fa`, `clade_founder_nts.csv` |
 | 3b. Mutation Counting | Translate mutations, count per-clade mutations (harmonized with PCP filtering); since v13 also per date cutoff | `mutations/{clade}_mutations.tsv`, `mutation_counts/aggregated.csv`, and the same under `upto_{cutoff}/` |
 | 4. Unified Count Table | Enumerate all possible mutations, join actual counts, compute masking flags once | `counts_all.csv` |
@@ -123,7 +123,7 @@ pixi run snakemake -j 4 --use-conda --configfile config/config.yaml \
 | Output | Description |
 |--------|-------------|
 | `pcps/{gene}/all_pcps.csv.gz` | All curated parent-child pairs with clade annotations, per protein in `pcp_genes`. Gzipped since v9 (#134); `pandas` and `dasm2`'s loader read it transparently |
-| `pcps/{gene}/all_pcps_dasm_ready.csv.gz` | DASM-training-ready PCPs (filters + 90/10 `in_train` split applied); per-clade siblings at `pcps/{gene}/{clade}_pcps_dasm_ready.csv.gz` |
+| `pcps/{gene}/all_pcps_dasm_ready.csv.gz` | DASM-training-ready PCPs (filters + 90/10 `in_train` split applied). One per unit; the per-clade siblings were retired in v14 (#169) |
 | `pcps/{gene}/pcp_curation_report.txt` | Report showing PCP filtering statistics |
 | `pcps/{gene}/filtered_branch_ids.csv` | Branch IDs dropped during PCP curation, aggregated across clades. Retained for inspection only — nothing in the pipeline reads it; harmonization with mutation counting comes from the shared `max_nt_mutations` / `max_reversions_*` config keys. Not gzipped |
 | `mat/clade_counts.csv` | Sample counts per clade |
@@ -422,6 +422,7 @@ Windows tile the full dated tree, anchored at the end date and stepping backward
 |-----------|-------------|---------|
 | `pcp_genes` | List of protein symbols to extract PCPs and gene-sliced founders for. PCP extraction is fanned over this list; each protein's coordinates come from `pcp_gene_cds_blocks` if it names the gene, otherwise from the reference GTF (`gtf.resolve_cds_blocks`), so outputs land under `pcps/{gene}/` and `clade_founders/{gene}/`. ORF1ab is reconstructed as one frameshifted CDS. Must be non-empty. Production `config.yaml` ships `[S]` (Spike-only, byte-identical to v5); the v9 production config uses `[S, ORF1a, ORF1b, M, N, E]` — every non-accessory protein, i.e. the four structural proteins plus the two replicase polyproteins, with the accessory ORFs (3a, 6, 7a, 7b, 8, 9b, 10) deliberately out of scope — and `config_test_data.yaml` uses `[S, ORF1ab, E, ORF1b]`. | `[S]` |
 | `pcp_gene_cds_blocks` | Optional map of gene → explicit CDS blocks (`[[start, end], ...]`, 1-based inclusive), for PCP genes the reference GTF does not carry. Currently `ORF1b: [[13442, 13468], [13468, 21552]]` (nsp12–nsp16; the two blocks share nt 13468, the −1 ribosomal frameshift, so the summed length 8112 nt = 2704 codons is in frame even though the span is 8111). Blocks are validated (ascending, in range, whole codons) because a mis-specified block still translates. **Add-only**: overriding a gene the GTF already defines raises, and every key must also appear in `pcp_genes`. Deliberately not fed to `edit_ref_gtf` / `ref_coding_sites`, so fitness outputs are untouched. | `{}` |
+| `pcp_gene_nt` | Map of gene → its CDS length in nucleotides, summed over its blocks. Required: every gene in `pcp_genes` must appear, and no other. It restates what the GTF and `pcp_gene_cds_blocks` already determine, because `extract_pcps_whole` sizes `mem_mb` from the gene's length at DAG time, when the GTF is a rule output that may not exist. `pcp_from_tree.py` re-derives the length from the blocks it resolves and raises on a mismatch, so the restatement cannot drift unnoticed. Production: `{S: 3819, ORF1a: 13215, ORF1b: 8112, M: 666, N: 1257, E: 225}`. | — |
 | `pcp_gene_to_fitness_gene` | Optional map of PCP gene → `{gene, codon_offset}`, naming the `aamut_fitness` gene that gene is validated against and the codon shift between them. Needed only where a PCP gene is absent from `aamut_fitness` under its own name and numbering: `ORF1a: {gene: ORF1ab, codon_offset: 0}` (ORF1a is dropped by `aamutfit.get_coding`) and `ORF1b: {gene: ORF1ab, codon_offset: 4392}`. The offset is re-derived from both genes' CDS blocks and cross-checked against the configured value, so a stale number fails loudly rather than shifting the comparison. | `{}` |
 
 PCP branch QC reuses the shared Mutation-Counting keys (`max_nt_mutations`, `max_reversions_to_ref`, `max_reversions_to_clade_founder`; see the Mutation Counting section) — there are no separate `pcp_max_*` parameters, so PCP extraction and clade/window mutation counting filter branches identically.
@@ -480,7 +481,7 @@ The pipeline applies multiple layers of filtering to ensure high-quality data fo
 
 ### PCP Extraction Filters
 
-During initial PCP extraction (`extract_pcps_by_clade`), branches are filtered based on:
+During PCP extraction (`extract_pcps_whole`), branches are filtered based on:
 
 1. **Maximum nucleotide mutations** (`max_nt_mutations`): Branches with more than this many mutations are excluded (default: 4)
 2. **Maximum reversions to reference** (`max_reversions_to_ref`): Branches reverting too many sites to the reference are excluded (default: 1)
@@ -488,21 +489,19 @@ During initial PCP extraction (`extract_pcps_by_clade`), branches are filtered b
 
 ### PCP Curation Filter
 
-`extract_pcps_by_clade` removes parent/child pairs whose sliced sequences are identical in the same pass that builds them:
+`extract_pcps_whole` removes parent/child pairs whose sliced sequences are identical in the same pass that builds them:
 
-1. **Identical sequences**: Parent and child sequences that are identical (in the gene region) are dropped before the per-clade `pcps/{gene}/{clade}_pcps.csv.gz` is written.
+1. **Identical sequences**: Parent and child sequences that are identical (in the gene region) are dropped before `pcps/{gene}/all_pcps.csv.gz` is written.
 
-The IDs of dropped branches are written to `pcps/{gene}/{clade}_filtered_branches.csv` and consumed downstream by mutation counting (see "Harmonized Mutation Counting" below).
+The IDs of dropped branches, with their clades, are written to `pcps/{gene}/filtered_branches.csv`. Nothing in the pipeline reads them; they are for inspection, and they are what `pcp_curation_report.txt` is built from.
 
 Note: Stop codons and ambiguous bases outside the gene region of interest do not cause PCPs to be filtered, as sequences are already sliced to the gene region during extraction. This ensures that sequence properties outside the gene region don't create artificial discrepancies in validation.
 
 ### Harmonized Mutation Counting
 
-To ensure consistency between PCP-derived and matUtils-derived mutation counts, the mutation counting step (`count_mutations_clade`) excludes branches that the PCP extraction step dropped. This is achieved by:
+PCP extraction and mutation counting agree because they share the `max_nt_mutations` / `max_reversions_to_ref` / `max_reversions_to_clade_founder` config keys, not because either reads the other's output. `count_mutations_clade` takes no filtered-branch input.
 
-1. `extract_pcps_by_clade` writes a per-clade list of filtered branch IDs (`pcps/{gene}/{clade}_filtered_branches.csv`)
-2. Mutation counting reads these IDs and excludes corresponding nodes from counting
-3. This ensures the same set of branches contributes to both PCP sequences and mutation counts
+> **Correction:** earlier revisions of this section described mutation counting as reading `{clade}_filtered_branches.csv` to exclude dropped branches. That was already stale when `OUTPUT_SCHEMA.md` recorded the same correction at v9. Since v14 the two chains also run on different trees -- counting per clade, PCPs on the unit's whole tree -- so branch-set equality no longer holds at all, which is why `validate_pcp_vs_counts` is unwired (#169).
 
 ### Site-Level Masking
 
@@ -626,12 +625,8 @@ results/
 │   └── fitness_trajectory.csv     # Per-window expected counts + delta_fitness_ratio
 ├── pcps/                          # One subdir per protein in pcp_genes (S, ORF1ab, E, ORF1b, ...)
 │   └── {gene}/
-│       ├── {clade}_pcps.csv.gz        # Curated parent-child pairs per clade (gzipped, v9+)
-│       ├── {clade}_pcps_dasm_ready.csv.gz # DASM-training-ready PCPs per clade (v2+)
-│       ├── {clade}_dasm_filter_report.txt # Per-filter drop counts (v2+)
-│       ├── {clade}_dasm_filter_stats.json # Machine-readable filter stats (v2+)
-│       ├── {clade}_filtered_branches.csv  # Branch IDs filtered during curation
-│       ├── all_pcps.csv.gz            # Aggregated curated PCPs across all clades
+│       ├── filtered_branches.csv      # Branch IDs filtered during curation, with clade (v14+)
+│       ├── all_pcps.csv.gz            # Curated PCPs for the unit, one row per branch (v14+)
 │       ├── all_pcps_dasm_ready.csv.gz # DASM-training-ready aggregate (v2+)
 │       ├── pcp_curation_report.txt    # PCP curation statistics
 │       ├── filtered_branch_ids.csv    # All filtered branch IDs (for mutation counting)
@@ -773,6 +768,22 @@ pixi run snakemake -j 4 --use-conda --configfile config/config_test_data.yaml
 # Validate results against expected
 pixi run python workflow/scripts/validate_test.py
 ```
+
+### Standalone checks that need a production tree
+
+Three scripts under `workflow/scripts/` are run by hand rather than by the
+pipeline, because the test tree is too small to give them an answer. They take
+Newick and CSV paths on the command line; `--help` has the arguments.
+
+| script | question | why not on test data |
+|---|---|---|
+| `verify_withholding.py` | does projecting the withheld set into a cutoff tree leave any root-to-target branch in training? | the test tree has no single-child node, so every projection is trivially one-to-one |
+| `compare_to_per_clade_pcps.py` | is every sequence difference between a whole-tree table and a v13 per-clade one explained by collapse? | no branch there is collapsed, so all 8 spike rows match with sequences equal |
+| `measure_pcp_duplication.py` | how many rows did the per-clade extraction duplicate? | every shared backbone branch is dropped as `identical_slice` first, so the count is 0 whether or not the fix works |
+
+Newick must be written from the same `.pb` the table came from: re-extracting
+renumbers nodes, and `matUtils extract -C` ignores `-s`, so a cutoff tree is
+written as a `.pb` first and annotated in a second call against that file.
 
 The validation checks:
 - Total number of PCPs extracted

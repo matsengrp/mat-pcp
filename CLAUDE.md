@@ -101,27 +101,27 @@ one-key `clade_subsamples` overlay layered on top of a config with a second
 
 ```bash
 # Run with pixi (recommended) -- both production trees
-pixi run snakemake -j 32 --resources mem_mb=600000 --use-conda \
+pixi run snakemake -j 24 --resources mem_mb=400000 --use-conda \
   --configfile config/config.yaml
 
 # Dry run
 pixi run snakemake -n --configfile config/config.yaml
 
-# Run specific target (per-tree output path; VERSION is currently v12)
-pixi run snakemake -j 32 --resources mem_mb=600000 --use-conda \
+# Run specific target (per-tree output path; VERSION is currently v14)
+pixi run snakemake -j 24 --resources mem_mb=400000 --use-conda \
   --configfile config/config.yaml \
-  results/public_2026-08-06_v12/aamut_fitness/all_aamut_fitness.csv
+  results/public_2026-08-06_v14/aamut_fitness/all_aamut_fitness.csv
 
 # Clean all outputs
 pixi run snakemake --delete-all-output \
   --configfile config/config.yaml
 ```
 
-`-j 32` rather than `-j 4`: every rule that measured single-threaded now
+`-j 24` rather than `-j 4`: every rule that measured single-threaded now
 declares `threads: 1` (pattern 16), so concurrency is what the run is bounded
 by.
 
-**`--resources mem_mb=600000` is not optional at `-j 32`, and omitting it
+**A `--resources mem_mb` budget is not optional, and omitting it
 OOM-kills the run.** `mem_mb` is enforced only when the run is given a budget
 for it, so without the flag the *only* throttle is `threads` -- and `threads: 1`
 lets 32 `mat_clade_subset` jobs run at once, each holding ~25 GB because
@@ -131,11 +131,28 @@ against a 995 GB box that is **shared with other users**. Measured: the
 cleanly with it at exactly 600000/28000 = 21 concurrent jobs and 370-382 GB
 resident. The makespan does not pay for the ceiling -- that stage is 3.3 of the
 run's 56.7 job-hours and `chronumental` is the critical path either way (pattern
-16). **600000 is this machine's number, not a portable constant**: size it from
-`free -g` leaving headroom for other users, and note the largest single
-declaration a job can request is `extract_pcps_by_clade`'s
-`max(6000, 300 x input.size_mb) x attempt`, ~154 GB on a retry -- a budget below
-that makes the job unschedulable rather than slow.
+16).
+
+**Size the budget from the cgroup, NOT from `free -g`.** That was the standing
+instruction here and it is wrong on this host: `free -g` reports 995 GB while
+`user.slice/user-48449.slice` caps `memory.max` at 531,502,202,880 bytes = 495
+GiB, shared across *every* session the user has on the box. The old 600000
+budget is 558.8 GiB, above that cap, so snakemake packs to a ceiling the kernel
+will not honour. It killed the v14 public run on 2027-01-01 at 1,747 of 4,482
+steps -- `session.slice: A process of this unit has been killed by the OOM
+killer` at the second the log stops, with `memory.peak` equal to `memory.max`.
+Read the real number before a run:
+
+```bash
+cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/memory.max   # bytes, or "max"
+```
+
+Two consequences. The budget must leave headroom *for your other sessions*: the
+same OOM had a second session peaked at 324 GiB doing analysis alongside the
+run, so heavy ad-hoc work and a production run do not fit at once. And a job
+whose declaration exceeds the cap is unschedulable rather than slow --
+`extract_pcps_whole` asks 207.2 GiB for ORF1a on attempt 1 and 621.7 GiB on
+attempt 3, which with `retries: 2` can never be scheduled here.
 
 ### Testing
 ```bash
@@ -387,7 +404,9 @@ mat-pcp/
    *cross-implementation* check against `dasm2 preprocess`, which writes plain
    CSV, so `test_summary.py` hashes the **decompressed** stream and the sentinel
    value is unchanged by compression — re-baselining it to a compressed-file md5
-   would silently retire the check; (b) pandas' gzip output embeds `mtime=now`
+   would silently retire the check. Since v14 (#169) it pins `content_checksum`,
+   the same stream with `parent_name`/`child_name` dropped, so a re-extraction
+   that renumbers nodes no longer moves it; (b) pandas' gzip output embeds `mtime=now`
    *and* the output filename (the FNAME flag), so `mtime=0` is required for a
    re-run to be byte-identical, which matters because `data-central` manifests pin
    `md5`/`xxh3` per file; (c) `aggregate_clade_pcps.py` derives the `clade` column
@@ -1394,7 +1413,10 @@ mat-pcp/
     makes that job unschedulable instead of slow. Note what the ceiling does
     *not* cost -- `mat_clade_subset` is 3.3 of the run's 56.7 job-hours and
     `chronumental` is the critical path either way, so capping it at 21 lanes
-    moves no makespan.
+    moves no makespan. **600000 is stale as advice**: it was sized from `free
+    -g`, and on 2027-01-01 the v14 public run OOM-died under it because the
+    real ceiling is the user cgroup's 495 GiB, not the box's 995 GB. The
+    production command above now reads 400000; size from `memory.max`.
 
     *An OOM kill is invisible from inside the pipeline, which is why the
     diagnosis is arithmetic rather than a log.* The three jobs' stderr simply
@@ -1604,8 +1626,10 @@ mat-pcp/
     mutation-tests the reader by editing **`workflow/modules/masking.py`** --
     which is why `read_masked_nt_indices` lives there rather than in the script.
 
-    *`DASM_READY_ALL_SENTINEL_MD5` does not move, and that is a fact about the
-    sentinel rather than about the change.* It is a cross-implementation check
+    *`DASM_READY_ALL_SENTINEL_MD5` did not move for #158, and that was a fact
+    about the sentinel rather than about the change.* (v14 moved it once, for the
+    reason recorded at its declaration: #169 renumbers nodes, so it now pins a
+    name-independent hash. Nothing in this entry is changed by that.) It is a cross-implementation check
     against `dasm2 preprocess`, whose own masking is still codon-granular, so the
     two implementations now deliberately disagree wherever a masked codon holds
     an unmasked mutated nucleotide. The claim is narrowed in writing to filters

@@ -121,6 +121,17 @@ pcp_genes:
 pcp_gene_cds_blocks:
   ORF1b: [[13442, 13468], [13468, 21552]]   # nsp12-nsp16; 8112 nt = 2704 codons
 
+# Each PCP gene's CDS length, summed over its blocks, for sizing
+# `extract_pcps_whole`'s mem_mb at DAG time; see the note in config.yaml. These
+# genes differ from production's (ORF1ab here, where production splits ORF1a and
+# ORF1b), so the table does too. `pcp_from_tree.py` checks each against the
+# blocks it resolves.
+pcp_gene_nt:
+  S: 3819
+  ORF1ab: 21288
+  ORF1b: 8112
+  E: 225
+
 # ORF1b is a PCP-only gene: it is an interior slice of ORF1ab and never appears
 # in aamut_fitness under its own name, so validation compares it against ORF1ab
 # shifted by this offset. The offset is re-derived from the CDS blocks and

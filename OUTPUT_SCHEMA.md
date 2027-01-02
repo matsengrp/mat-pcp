@@ -4,9 +4,38 @@ This document describes the column schemas for the primary consumer-facing outpu
 
 For information on running the pipeline, see [README.md](README.md).
 
+## Whole-Unit Trees (v14+)
+
+### `mat/whole/{cut_dir}tree.pb`, `clades.tsv`, `samples.txt`
+
+One subtree per unit holding every clade at once, beside the per-clade subtrees rather than replacing them — the counting chain still reads `mat/clades/{cut_dir}{clade}_tree.pb`.
+
+| file | contents |
+|---|---|
+| `samples.txt` | the union of that unit's `mat/clades/{cut_dir}{clade}_samples.txt` lists, sorted and deduplicated. On the public tree the full-tree union is 8,368,919 samples against 8,371,155 in `mat/filtered_metadata.tsv.gz`, short by the 2,236 leaves of the excluded clades `21A` and `25I`. |
+| `tree.pb` | `matUtils extract -s samples.txt` from the same filtered tree `mat_clade_subset` reads |
+| `clades.tsv` | `matUtils extract -C` on **that** `tree.pb`: `clade<TAB>root_id<TAB>from_tree_root`, in that tree's own node namespace |
+
+A cutoff at or past the tree's last leaf reproduces the full tree's three files byte-for-byte, by construction rather than by two rule bodies agreeing.
+
+**Three things about `clades.tsv` a consumer has to handle.** It lists pango lineages as well as Nextstrain clades, so match `^[0-9]{2}[A-Z]` and ignore the rest. A Nextstrain clade is spelled inconsistently between extractions — `21J (Delta)` in one table, `21J` in another — so match the code and drop what follows it. And it is a superset of the roster, since `matUtils` annotates every clade the tree carries including those `clades_to_exclude` and `max_clades` left out: 58 against a 56-clade roster on the public tree.
+
+**Node names do not survive a re-extraction**, so anything keyed on them must read this exact `tree.pb`. `matUtils extract -s -t` and `matUtils extract -s -o` disagree on node names for one sample list; at `upto_2023-01-01` they write Newicks of 433,780,653 and 434,018,257 bytes. For the same reason `-C` is a second call against the written `.pb`: `-C` ignores `-s` and would otherwise report the *input* tree's annotations, in the input tree's namespace.
+
 ## Parent-Child Pairs (PCPs)
 
-### `pcps/{gene}/all_pcps.csv.gz` and `pcps/{gene}/{clade}_pcps.csv.gz`
+### One table per unit (v14+)
+
+Since v14 (#169) there is one PCP table per unit — `pcps/{gene}/{cut_dir}all_pcps.csv.gz` — extracted from `mat/whole/{cut_dir}tree.pb` in a single pass, rather than one file per clade concatenated into an aggregate. A branch appears **once per unit** instead of once per clade containing it. The per-clade tier (`{clade}_pcps.csv.gz`, `{clade}_pcps_dasm_ready.csv.gz`, `{clade}_filtered_branches.csv`) is gone; nothing read it.
+
+Measured on `public_2026-08-06`, gene S: duplicate copies were 263 rows of 771,940 (0.034%), and the rebuild adds 45 rows from collapsed stems that re-resolve, for a net of −218. The duplication was concentrated on the backbone — the widest cross-clade `(parent, child)` pair spans 36 clades in the old corpus and 7 in the new.
+
+The `clade` column is written by the extraction itself rather than added from a filename, since one extraction spans every clade. A branch takes the clade of its **child** node, resolved to the nearest ancestor annotated with a clade that is in the unit's roster. Restricting to the roster is what makes this agree with the per-clade label: `matUtils` annotates every clade the tree carries, including ones `max_clades` or `clades_to_exclude` left out, while a per-clade extraction labels a branch by the subtree it came from. It is also what guarantees the `max_reversions_to_clade_founder` filter a founder to run against.
+
+`parent_name`/`child_name` are **not** comparable with a v13 table's: each extraction numbers its own nodes. Compare on `(clade, parent, child)` instead.
+
+
+### `pcps/{gene}/all_pcps.csv.gz`
 
 Curated parent-child sequence pairs extracted from the mutation-annotated tree. These represent evolutionary transitions along tree branches and are suitable for training sequence models (e.g., DASM).
 
@@ -14,7 +43,7 @@ Curated parent-child sequence pairs extracted from the mutation-annotated tree. 
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `clade` | string | Nextstrain clade identifier (e.g., "19A", "20B", "21K"). Only present in `all_pcps.csv.gz`. |
+| `clade` | string | Nextstrain clade identifier (e.g., "19A", "20B", "21K"). Written by the extraction since v14, which resolves each branch to the clade of its child node. |
 | `parent_name` | string | Internal tree node identifier for the parent node. May be a sample accession (for leaf nodes) or an internal node ID. |
 | `child_name` | string | Internal tree node identifier for the child node. |
 | `parent` | string | Parent nucleotide sequence, sliced to this protein's coding sequence. PCP extraction is fanned over the `pcp_genes` config list; each protein's CDS blocks come from the `pcp_gene_cds_blocks` config map if it names the gene, otherwise from the reference GTF (`gtf.resolve_cds_blocks`), so outputs live under a per-gene subdirectory (`pcps/{gene}/`). ORF1ab is reconstructed as one frameshifted CDS (its two blocks share nt 13468); `ORF1b` (v9+, nsp12–nsp16) is a config-supplied gene using the same two-block form, 8112 nt = 2704 codons. |
@@ -26,7 +55,7 @@ Curated parent-child sequence pairs extracted from the mutation-annotated tree. 
 - PCPs have been curated to remove branches with identical parent/child sequences (in the gene region). As of v2, this filter is applied during extraction in the same pass that builds the table; there is no separate `mat/clades/{clade}_pcps_raw.csv` file.
 - The filtering criteria (max mutations, max reversions) are controlled by the shared Mutation-Counting config parameters `max_nt_mutations`, `max_reversions_to_ref`, and `max_reversions_to_clade_founder` (as of v8; PCP extraction and clade/window mutation counting filter branches identically).
 
-### `pcps/{gene}/all_pcps_dasm_ready.csv.gz` and `pcps/{gene}/{clade}_pcps_dasm_ready.csv.gz` (v2+; gzipped in v9+)
+### `pcps/{gene}/all_pcps_dasm_ready.csv.gz` (v2+; gzipped in v9+; per-clade tier retired in v14)
 
 DASM-training-ready sibling of `*_pcps.csv.gz`. Same row schema as the parent file plus one column (`in_train`). The filter set + train/val split are applied in the pipeline so downstream consumers (e.g. `data-central` manifests) can read these files directly without any post-processing step.
 
@@ -56,19 +85,20 @@ DASM-training-ready sibling of `*_pcps.csv.gz`. Same row schema as the parent fi
 - `pcps/{gene}/{clade}_dasm_filter_report.txt` — human-readable per-filter drop counts.
 - `pcps/{gene}/{clade}_dasm_filter_stats.json` — machine-readable equivalent for downstream tooling.
 
-### `pcps/{gene}/{clade}_filtered_branches.csv`
+### `pcps/{gene}/{cut_dir}filtered_branches.csv`
 
-Branch identifiers that were excluded during PCP curation. Deliberately **not** gzipped in v9 (#134): a single ID column of at most a few hundred MB, where staying readable with plain shell tools is worth more than the space.
+Branch identifiers excluded during PCP curation, one file per unit since v14. Deliberately **not** gzipped in v9 (#134): a small ID column where staying readable with plain shell tools is worth more than the space.
 
 | Column | Type | Description |
 |--------|------|-------------|
 | `child_name` | string | Tree node identifier for branches that failed curation filters. |
+| `clade` | string | That branch's clade (v14+). Written by the extraction, which is how `pcp_curation_report.txt` keeps its per-clade breakdown now that there are no per-clade filenames to read it from. |
 
-### `pcps/{gene}/filtered_branch_ids.csv`
+### `pcps/{gene}/{cut_dir}filtered_branch_ids.csv`
 
-Aggregated list of all filtered branch IDs across all clades. Not gzipped, as above.
+The same IDs, written by `rule curation_report` beside the report. Not gzipped, as above.
 
-> **Correction (v9):** earlier revisions of this document described the per-clade `{clade}_filtered_branches.csv` as "used internally to harmonize mutation counting with PCP extraction." That is stale. Nothing in the pipeline reads either file; harmonization comes from PCP extraction and mutation counting sharing the `max_nt_mutations` / `max_reversions_to_ref` / `max_reversions_to_clade_founder` config keys. Both files are retained for inspection only.
+> **Correction (v9):** earlier revisions of this document described the per-clade `{clade}_filtered_branches.csv` as "used internally to harmonize mutation counting with PCP extraction." That is stale. Nothing in the pipeline reads either file; harmonization comes from PCP extraction and mutation counting sharing the `max_nt_mutations` / `max_reversions_to_ref` / `max_reversions_to_clade_founder` config keys. Both files are retained for inspection only. (v14 retired the per-clade file; the per-unit one is still inspection-only.)
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -145,12 +175,11 @@ For each date in the per-tree config key `pcp_date_cutoffs`, the whole per-gene 
 
 | Path | Same schema as |
 |------|----------------|
-| `pcps/{gene}/upto_{cutoff}/{clade}_pcps.csv.gz` | `pcps/{gene}/{clade}_pcps.csv.gz` |
 | `pcps/{gene}/upto_{cutoff}/all_pcps.csv.gz` | `pcps/{gene}/all_pcps.csv.gz` |
-| `pcps/{gene}/upto_{cutoff}/{clade}_filtered_branches.csv` | `pcps/{gene}/{clade}_filtered_branches.csv` |
+| `pcps/{gene}/upto_{cutoff}/filtered_branches.csv` | `pcps/{gene}/filtered_branches.csv` |
 | `pcps/{gene}/upto_{cutoff}/filtered_branch_ids.csv` | `pcps/{gene}/filtered_branch_ids.csv` |
 | `pcps/{gene}/upto_{cutoff}/pcp_curation_report.txt` | `pcps/{gene}/pcp_curation_report.txt` |
-| `pcps/{gene}/upto_{cutoff}/{clade}_pcps_dasm_ready.csv.gz`, `all_pcps_dasm_ready.csv.gz` | their full-tree counterparts |
+| `pcps/{gene}/upto_{cutoff}/all_pcps_dasm_ready.csv.gz` | its full-tree counterpart |
 | `pcps/{gene}/upto_{cutoff}/*_dasm_filter_report.txt`, `*_dasm_filter_stats.json` | their full-tree counterparts |
 
 Supporting outputs: `mat/clades/upto_{cutoff}/{clade}_samples.txt` (the sample list handed to `matUtils`), `mat/clades/upto_{cutoff}/{clade}_tree.pb` (the truncated subtree), and `mat/clade_counts_by_cutoff.csv` (the checkpoint's per-(cutoff, clade) counts). The sample list and the subtree sit under `mat/clades/` rather than a separate `mat/cutoffs/` tree because `mat/clades/{clade}_samples.txt` is the single input determining a clade's subtree: writing the restricted list there is all a cutoff adds, and `mat_clade_subset` then builds the subtree with no second rule (#163). Before v13 these were at `mat/cutoffs/upto_{cutoff}/`.
@@ -439,7 +468,7 @@ Whole-genome founder sequence (FASTA) for each clade, computed by applying the c
 
 ### `clade_founders/{gene}/{clade}.fa`
 
-Gene-sliced founder sequence for each clade and each protein in the `pcp_genes` config list. Contains just that protein's coding sequence, taken from that gene's CDS blocks (via `gtf.resolve_cds_blocks` — the `pcp_gene_cds_blocks` config map where it names the gene, otherwise the reference GTF) and excluding the trailing stop codon; the subdirectory is the gene symbol verbatim (e.g. `clade_founders/S/`, `clade_founders/ORF1ab/`, `clade_founders/E/`). ORF1ab is reconstructed as one in-frame CDS across the ribosomal frameshift — its two GTF blocks share nt 13468 — giving 21288 nt = 7096 codons; Spike is positions 21563-25381 (1-based, inclusive), 3819 nt = 1273 codons. Each slice byte-aligns with the `parent`/`child` sequences in the matching `pcps/{gene}/{clade}_pcps.csv.gz`, so it can be used directly as the wildtype for training ParentIndependent DASM models.
+Gene-sliced founder sequence for each clade and each protein in the `pcp_genes` config list. Contains just that protein's coding sequence, taken from that gene's CDS blocks (via `gtf.resolve_cds_blocks` — the `pcp_gene_cds_blocks` config map where it names the gene, otherwise the reference GTF) and excluding the trailing stop codon; the subdirectory is the gene symbol verbatim (e.g. `clade_founders/S/`, `clade_founders/ORF1ab/`, `clade_founders/E/`). ORF1ab is reconstructed as one in-frame CDS across the ribosomal frameshift — its two GTF blocks share nt 13468 — giving 21288 nt = 7096 codons; Spike is positions 21563-25381 (1-based, inclusive), 3819 nt = 1273 codons. Each slice byte-aligns with the `parent`/`child` sequences in the matching `pcps/{gene}/all_pcps.csv.gz`, so it can be used directly as the wildtype for training ParentIndependent DASM models.
 
 **`ORF1b` (v9+, #133).** A PCP-only gene, added through `pcp_gene_cds_blocks` rather than the reference GTF: blocks `[[13442, 13468], [13468, 21552]]`, 8112 nt = 2704 codons, covering nsp12–nsp16. It is exactly ORF1ab codons 4393–7096, so `clade_founders/ORF1b/{clade}.fa` is byte-identical to `clade_founders/ORF1ab/{clade}.fa[13176:21288]` for every clade — an invariant `validate_test.py` enforces. Note it spans the frameshift rather than starting after it: nsp12's first 9 residues are translated in ORF1a's frame, so the post-slippage block alone would clip them. ORF1b appears in **no** fitness output by design (`counts_all.csv`, the GLM, and `aamut_fitness` are unchanged); adding it to the GTF would have made an 8 kb stretch multi-gene and altered every fitness output.
 

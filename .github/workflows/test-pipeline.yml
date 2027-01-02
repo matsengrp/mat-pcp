@@ -675,33 +675,6 @@ jobs:
             print('\nAll clade trees present!')
         "
 
-    - name: Verify per-clade PCP files
-      run: |
-        pixi run python -c "
-        import pandas as pd
-        import os
-
-        # Get adequate clades
-        df = pd.read_csv('${OUTPUT_DIR}/mat/clade_counts.csv')
-        clade_col = df.columns[0]
-        adequate = df[df['adequate_sample_counts'] == True][clade_col].tolist()
-
-        print(f'Checking {len(adequate)} clade PCP files...')
-
-        for clade in adequate:
-            pcp_file = f'${OUTPUT_DIR}/pcps/S/{clade}_pcps.csv.gz'
-            if os.path.exists(pcp_file):
-                pcp_df = pd.read_csv(pcp_file)
-                print(f'  {clade}: {len(pcp_df)} PCPs')
-
-                # Validate structure
-                assert 'parent' in pcp_df.columns
-                assert 'child' in pcp_df.columns
-                assert 'branch_length' in pcp_df.columns
-            else:
-                print(f'  {clade}: MISSING')
-        "
-
     - name: Verify aggregated PCP file
       run: |
         test -f $OUTPUT_DIR/pcps/S/all_pcps.csv.gz
@@ -1262,32 +1235,6 @@ jobs:
             print(f'delta_fitness_ratio range: [{agg[\"delta_fitness_ratio\"].min():.2f}, {agg[\"delta_fitness_ratio\"].max():.2f}]')
         "
 
-    - name: Verify PCP-derived AA counts
-      run: |
-        test -f $OUTPUT_DIR/validation/S/pcp_aa_counts.csv
-        pixi run python -c "
-        import pandas as pd
-
-        pcp_counts = pd.read_csv('${OUTPUT_DIR}/validation/S/pcp_aa_counts.csv')
-        print(f'PCP-derived AA counts: {len(pcp_counts)} entries')
-
-        if len(pcp_counts) > 0:
-            # Check structure
-            assert 'clade' in pcp_counts.columns, 'Missing clade column'
-            assert 'aa_mutation' in pcp_counts.columns, 'Missing aa_mutation column'
-            assert 'pcp_count' in pcp_counts.columns, 'Missing pcp_count column'
-
-            # Print summary
-            print(f'Unique AA mutations: {pcp_counts[\"aa_mutation\"].nunique()}')
-            print(f'Clades: {sorted(pcp_counts[\"clade\"].unique())}')
-        "
-
-    - name: Verify validation report
-      run: |
-        test -f $OUTPUT_DIR/validation/S/pcp_vs_counts_report.txt
-        test -f $OUTPUT_DIR/validation/S/pcp_vs_counts_discrepancies.csv
-        cat $OUTPUT_DIR/validation/S/pcp_vs_counts_report.txt
-
     # ORF1b is the pcp_gene_cds_blocks override path, end-to-end: its coordinates
     # come from config rather than the GTF, and it is validated against ORF1ab
     # shifted by 4392 codons because it never appears in aamut_fitness under its
@@ -1306,8 +1253,6 @@ jobs:
     - name: Verify ORF1b PCPs came from the config coordinate override
       run: |
         test -f $OUTPUT_DIR/pcps/ORF1b/all_pcps.csv.gz
-        test -f $OUTPUT_DIR/validation/ORF1b/pcp_vs_counts_report.txt
-        cat $OUTPUT_DIR/validation/ORF1b/pcp_vs_counts_report.txt
         pixi run python -c "
         import pandas as pd, sys
 
@@ -1354,32 +1299,13 @@ jobs:
         if lengths != {cds_nt}:
             sys.exit(f'ORF1b PCP sequences must all be {cds_nt} nt; got {sorted(lengths)}')
 
-        report = open('${OUTPUT_DIR}/validation/ORF1b/pcp_vs_counts_report.txt').read()
-        for needle in [f'Compared against aamut_fitness gene: {fitness_gene}',
-                       f'Corresponding codons: {n_codons}']:
-            if needle not in report:
-                sys.exit(f'ORF1b report is missing {needle!r}; the fitness-gene '
-                         f'remapping did not happen, so the comparison is vacuous')
-        print(f'ORF1b validated against {fitness_gene} over {n_codons} '
-              f'corresponding codons')
-
-        # No gene's report may be VACUOUS or have compared zero rows. This is the
-        # only coverage for that branch: it lives in validate_pcp_vs_aamut.py and
-        # nothing else asserts it, so removing it restored the pre-#133 wording
-        # with every test still green.
-        import glob as _glob
-        checked = 0
-        for path in sorted(_glob.glob('${OUTPUT_DIR}/validation/*/pcp_vs_counts_report.txt')):
-            body = open(path).read()
-            if 'VACUOUS' in body:
-                sys.exit(f'{path} reports VACUOUS: zero discrepancies and zero '
-                         f'matches, i.e. nothing was compared')
-            if 'PCP-derived count rows compared: 0\n' in body:
-                sys.exit(f'{path} compared 0 PCP-derived rows')
-            checked += 1
-        if checked == 0:
-            sys.exit('no validation reports found to check for vacuity')
-        print(f'{checked} validation reports are non-vacuous')
+        # The report-needle and VACUOUS checks that stood here are gone with
+        # validate_pcp_vs_counts (#169). They asserted that PCP-derived amino
+        # acid counts matched aamut_fitness; PCPs now come from one whole tree
+        # per unit while counts still run per clade, so the two sides count
+        # different branch sets and the comparison has no defined target to be
+        # non-vacuous about. The coordinate checks below do not depend on it:
+        # they read the config, the PCP table, and counts_all.csv directly.
 
         # Two derivations of one thing, and #158 changed where each comes from.
         # ORF1b: nt_index in its own masked_nt_sites.csv, widened to codons --
@@ -1440,29 +1366,6 @@ jobs:
         print(f'ORF1b masks {len(orf1b_mask)} codon sites (from nt_index) == '
               f'{fitness_gene}[{first}:{last}] - {offset} (from counts_all.csv '
               f'codon_site, {len(orf1ab_mask)} sites before the shift)')
-        "
-
-    - name: Check validation results
-      run: |
-        pixi run python -c "
-        import pandas as pd
-
-        # Load discrepancies
-        disc = pd.read_csv('${OUTPUT_DIR}/validation/S/pcp_vs_counts_discrepancies.csv')
-        print(f'Validation discrepancies: {len(disc)}')
-
-        # Check if validation passed
-        if len(disc) == 0:
-            print('SUCCESS: PCP and aamut_fitness counts match exactly!')
-        else:
-            print(f'WARNING: {len(disc)} discrepancies found')
-            # Analyze discrepancy types
-            only_pcp = len(disc[disc['actual_count'] == 0])
-            only_aamut = len(disc[disc['pcp_count'] == 0])
-            mismatch = len(disc) - only_pcp - only_aamut
-            print(f'  Only in PCPs: {only_pcp}')
-            print(f'  Only in aamut_fitness: {only_aamut}')
-            print(f'  Count mismatches: {mismatch}')
         "
 
     - name: Verify sliding-window outputs

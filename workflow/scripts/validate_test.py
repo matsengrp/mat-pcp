@@ -1,12 +1,29 @@
 #!/usr/bin/env python3
 """Validate test pipeline outputs against expected results."""
 
+import filecmp
+import glob
 import json
 import math
 import os
 import re
 import sys
 from pathlib import Path
+
+def clade_code(label):
+    """The bare Nextstrain code in a clade label, or None.
+
+    ``matUtils extract -C`` spells a clade as ``20H (Beta)`` while
+    ``clade_founder_nts.csv`` holds ``20H``; on the production tree 49 of 58
+    labels carry a suffix and only 9 match a founder code exactly. Comparing
+    the raw field against a founder code therefore skips most of the roster,
+    which is how the root check below was silently covering 9 of 56 clades --
+    and the test fixture's clades are all bare, so CI could not show it.
+    Normalize through here rather than restating the pattern.
+    """
+    m = re.match(r"^([0-9]{2}[A-Z])( |$)", str(label))
+    return m.group(1) if m else None
+
 
 # Cross-version integrity sentinel for the gene-sliced 19A spike founder.
 # 19A spike is byte-stable across SARS-CoV-2 mat-pcp cutoff dates because the
@@ -42,7 +59,23 @@ SPIKE_19A_SENTINEL_MD5 = "b948f2a1f20edbce64cfff1dc540c119"
 # cross-implementation check, and it would not even be stable, since pandas
 # embeds the output filename in the gzip header (FNAME) and, unless
 # ``mtime=0`` is passed, the write time as well.
-DASM_READY_ALL_SENTINEL_MD5 = "5e538bd088e676b485a11a04745221e9"
+#
+# **v14 (#169) re-pinned this once, to a node-name-independent hash.** The
+# value was ``5e538bd088e676b485a11a04745221e9`` over the whole decompressed
+# stream. #169 extracts PCPs from one whole tree per unit instead of one
+# subtree per clade, and an extraction numbers its own nodes, so
+# ``parent_name``/``child_name`` changed while nothing else did. That was
+# verified rather than assumed: the pre-#169 pipeline was rebuilt at commit
+# ``0094d68`` and its output compared column by column against the new one.
+# ``clade``, ``parent``, ``child``, ``branch_length`` and ``in_train`` are
+# identical, the same row is held out, and row order is unchanged -- only the
+# two name columns differ, and the old build reproduces the old value exactly.
+# The sentinel now pins ``content_checksum``, which drops those two columns,
+# so it survives a renumbering instead of breaking on one. Row order is still
+# part of what it pins, because the train/val split is positional. The claim
+# is unchanged: filters 1-5 plus the train/val RNG match ``dasm2 preprocess``.
+# Do NOT re-baseline it for any other reason.
+DASM_READY_ALL_SENTINEL_MD5 = "cf132e1befe389a11eaadef5658e482c"
 
 
 def is_close(actual, expected, rel_tol=1e-6, abs_tol=1e-9):
@@ -245,20 +278,27 @@ def compare_summaries(actual, expected):
             # must equal the dasm2 reference output (proves byte-equivalence
             # to filter_viral_pcps.sh). Taken on the decompressed stream since
             # #134, so the expected value is unchanged by compression.
-            if act_agg.get('checksum') and act_agg.get('checksum') != DASM_READY_ALL_SENTINEL_MD5:
+            act_content = act_agg.get('content_checksum')
+            if act_content and act_content != DASM_READY_ALL_SENTINEL_MD5:
                 differences.append(
                     f"dasm_ready aggregate sentinel md5 mismatch: expected "
-                    f"{DASM_READY_ALL_SENTINEL_MD5}, got {act_agg.get('checksum')}"
+                    f"{DASM_READY_ALL_SENTINEL_MD5}, got {act_content}"
+                )
+            elif not act_content:
+                differences.append(
+                    "dasm_ready aggregate has no content_checksum; the "
+                    "cross-implementation sentinel cannot be checked"
                 )
 
-            # Per-clade checksum diffs
-            for clade, exp_md5 in exp_dasm.get('per_clade_checksums', {}).items():
-                act_md5 = act_dasm.get('per_clade_checksums', {}).get(clade)
-                if act_md5 != exp_md5:
-                    differences.append(
-                        f"dasm_ready per-clade {clade} md5 mismatch: expected "
-                        f"{exp_md5}, got {act_md5}"
-                    )
+            # #169 retired the per-clade dasm-ready tier, so the assertion
+            # inverts: these files must NOT exist. Their checksums are gone
+            # from the fixture; any that reappear mean a rule was restored.
+            stale = act_dasm.get('per_clade_checksums', {})
+            if stale:
+                differences.append(
+                    f"per-clade dasm_ready files still produced: "
+                    f"{sorted(stale)} -- #169 retired that tier"
+                )
 
     # Check aamut_fitness outputs
     if expected.get('aamut_fitness_summary'):
@@ -1729,6 +1769,7 @@ def validate_cutoff_pcps(output_dir):
 
     n_checked_pcps = 0
     n_late = 0
+    _unit_pcp_cache = {}
     for _, row in summary.iterrows():
         cutoff, clade, subdir = row["cutoff"], row["clade"], row["output_subdir"]
         included = bool(row["included"])
@@ -1768,24 +1809,44 @@ def validate_cutoff_pcps(output_dir):
                 f"{samples_path} exists -- a stale intermediate from an "
                 f"earlier fan-out, not a skip"
             )
+        # Since #169 there is one table per (cutoff, gene) carrying a ``clade``
+        # column, so inclusion is read off that column rather than off the
+        # existence of a per-clade file. The "recorded but not performed" test
+        # survives unchanged in meaning: an excluded clade must contribute no
+        # rows. The reverse does not hold -- an included clade may legitimately
+        # contribute none, since every one of its branches can fail QC -- and
+        # the old check could not see that either, because it only required the
+        # file to exist, not to be non-empty.
         for gene in genes:
-            pcp_path = os.path.join(pcps_root, gene, subdir, f"{clade}_pcps.csv.gz")
-            if included and not os.path.isfile(pcp_path):
-                diffs.append(f"{cutoff}/{clade}: included but {pcp_path} absent")
-                continue
-            if not included:
-                if os.path.isfile(pcp_path):
+            unit_table = os.path.join(pcps_root, gene, subdir, "all_pcps.csv.gz")
+            if not os.path.isfile(unit_table):
+                if included:
                     diffs.append(
-                        f"{cutoff}/{clade}: recorded included=False, yet "
-                        f"{pcp_path} was published -- the skip was recorded but "
-                        f"not performed"
+                        f"{cutoff}/{clade}: included but {unit_table} absent"
                     )
                 continue
-            if strain_dates is None:
-                continue
-            pcps = pd.read_csv(pcp_path)
+            table = _unit_pcp_cache.get((subdir, gene))
+            if table is None:
+                table = pd.read_csv(
+                    unit_table, usecols=["clade", "child_name"]
+                )
+                _unit_pcp_cache[(subdir, gene)] = table
+            if not included and (table["clade"] == clade).any():
+                diffs.append(
+                    f"{cutoff}/{clade}: recorded included=False, yet "
+                    f"{int((table['clade'] == clade).sum())} of its rows were "
+                    f"published in {unit_table} -- the skip was recorded but "
+                    f"not performed"
+                )
+
+    # The collection-date leak check, once per (cutoff, gene) rather than once
+    # per (cutoff, clade, gene): #169 left one table per unit, so sweeping it
+    # whole covers every clade including any the roster failed to mention.
+    if strain_dates is not None:
+        for (subdir, gene), table in sorted(_unit_pcp_cache.items()):
+            cutoff = subdir[len("upto_"):] if subdir.startswith("upto_") else subdir
             bound = pd.Timestamp(cutoff)
-            for name in pcps["child_name"]:
+            for name, clade in zip(table["child_name"], table["clade"]):
                 date = strain_dates.get(name)
                 if date is not None and date > bound:
                     n_late += 1
@@ -1794,7 +1855,7 @@ def validate_cutoff_pcps(output_dir):
                             f"{cutoff}/{clade}/{gene}: PCP child {name!r} was "
                             f"collected {date.date()}, after the cutoff"
                         )
-            n_checked_pcps += len(pcps)
+            n_checked_pcps += len(table)
 
     # Independent recomputation of the predicted-date filter over what was actually
     # published. Reads the bound from the roster, so it cannot drift from the
@@ -2173,6 +2234,339 @@ def validate_cutoff_pcps(output_dir):
     if drift_note:
         note = f"{note}; {drift_note}"
     return diffs, note
+
+
+def validate_whole_pcps(output_dir):
+    """Each unit has one PCP table, and the per-clade tier is gone (#169).
+
+    Three things are asserted, and they are the ones step 5 can break:
+
+    * ``all_pcps.csv.gz`` exists per (unit, gene), carries a ``clade`` column,
+      and has a unique ``child_name``.  Uniqueness is criterion 1 and the
+      property the withheld set is projected onto -- a repeated name means one
+      name standing for two branches, and a row-level holdout cannot separate
+      them.
+    * No ``{clade}_pcps.csv.gz``, ``{clade}_pcps_dasm_ready.csv.gz`` or
+      ``{clade}_filtered_branches.csv`` survives anywhere under ``pcps/``.
+    * ``all_pcps_dasm_ready.csv.gz`` and ``pcp_curation_report.txt`` do exist
+      for every unit.  Retiring the per-clade tier must not take the training
+      input or the QC report with it, and those two are what downstream reads.
+
+    Criterion 6 is checked in the two places it can be checked without a tree
+    parser, which this script does not have:
+
+    * Every ``clade`` value in the table has founder rows in
+      ``clade_founder_nts.csv``.  This is the failure the whole-tree path
+      introduced and the roster restriction fixed: a branch labelled with a
+      clade outside the roster has no founder, ``founders_by_clade.get()``
+      returns ``None``, and ``max_reversions_to_clade_founder`` is skipped for
+      that branch without a word.  A clade in the table but not the founder
+      table means the filter ran on nothing.
+    * Where a clade's own root node from ``mat/whole/{cut_dir}clades.tsv``
+      appears as a ``child_name``, that row's ``clade`` is that clade.  The
+      table and the PCP rows are written from the same tree object but by
+      different code, and this is the branch where the two must agree most --
+      the founder branch, which decides the clade of everything below it.
+
+    **The duplication numbers are reported, not asserted.** This tree is small
+    enough that every shared backbone branch is dropped as ``identical_slice``
+    before it can be duplicated, so cross-clade pairs and in-clade repeats are
+    expected to be zero here and say nothing about the fix.  On the public
+    tree they are 5,559 and 291,201; see ``measure_pcp_duplication.py``.
+    """
+    import pandas as pd
+
+    differences = []
+    pcp_root = os.path.join(output_dir, "pcps")
+    if not os.path.isdir(pcp_root):
+        return [], ""
+
+    retired = ("_pcps.csv.gz", "_pcps_dasm_ready.csv.gz",
+               "_filtered_branches.csv")
+    leftovers = [
+        os.path.relpath(os.path.join(dirpath, name), pcp_root)
+        for dirpath, _, names in os.walk(pcp_root)
+        for name in names
+        if name.endswith(retired) and not name.startswith("all_")
+    ]
+    if leftovers:
+        differences.append(
+            f"per-clade PCP files still present under pcps/: "
+            f"{len(leftovers)} file(s), e.g. {sorted(leftovers)[:3]}"
+        )
+
+    # Clades that have a founder, for criterion 6's first half. Read once:
+    # it is one file per unit and the same for every gene.
+    founder_clades = {}
+    for unit in [""] + sorted(
+        u for u in os.listdir(output_dir)
+        if u.startswith("upto_") and os.path.isdir(os.path.join(output_dir, u))
+    ):
+        fn = os.path.join(output_dir, unit, "clade_founder_nts.csv")
+        if os.path.exists(fn):
+            founder_clades[unit] = set(
+                pd.read_csv(fn, usecols=["clade"])["clade"].unique()
+            )
+
+    checked = 0
+    xclade = repeated = 0
+    founder_checks = root_checks = 0
+    seen_by_unit = {}
+    for gene in sorted(os.listdir(pcp_root)):
+        gdir = os.path.join(pcp_root, gene)
+        if not os.path.isdir(gdir):
+            continue
+        units = [""] + sorted(
+            u for u in os.listdir(gdir)
+            if u.startswith("upto_") and os.path.isdir(os.path.join(gdir, u))
+        )
+        for unit in units:
+            label = f"{gene}/{unit or 'full tree'}"
+            table = os.path.join(gdir, unit, "all_pcps.csv.gz")
+            if not os.path.exists(table):
+                differences.append(f"{label}: no all_pcps.csv.gz")
+                continue
+            for needed in ("all_pcps_dasm_ready.csv.gz",
+                           "pcp_curation_report.txt"):
+                if not os.path.exists(os.path.join(gdir, unit, needed)):
+                    differences.append(f"{label}: no {needed}")
+
+            table_df = pd.read_csv(table)
+            checked += 1
+
+            if "clade" not in table_df.columns:
+                differences.append(
+                    f"{label}: all_pcps.csv.gz has no clade column"
+                )
+                continue
+
+            seen_by_unit.setdefault(unit, set()).update(
+                table_df["clade"].unique()
+            )
+
+            n_dup = int(table_df["child_name"].duplicated().sum())
+            if n_dup:
+                differences.append(
+                    f"{label}: {n_dup} duplicate child_name(s); a branch must "
+                    f"appear once per unit"
+                )
+
+            # Criterion 6, first half: every labelled clade has a founder, so
+            # the reversion filter had something to run against.
+            if unit in founder_clades:
+                orphans = sorted(
+                    set(table_df["clade"].unique()) - founder_clades[unit]
+                )
+                if orphans:
+                    differences.append(
+                        f"{label}: clade(s) {orphans} appear in all_pcps.csv.gz "
+                        f"but have no rows in clade_founder_nts.csv, so "
+                        f"max_reversions_to_clade_founder was skipped for them"
+                    )
+                else:
+                    founder_checks += 1
+
+            # Criterion 6, second half: a clade's own root node, where it is a
+            # child in this table, carries that clade.
+            #
+            # Only for roster clades, and this restriction is the rule rather
+            # than a convenience.  ``clades.tsv`` is whatever ``matUtils -C``
+            # found on the tree, which is a superset twice over: it carries
+            # pango lineages beside Nextstrain clades (``B.20``, ``A.1``), and
+            # it carries Nextstrain clades that ``max_clades`` or
+            # ``clades_to_exclude`` left out of the run.  A branch under an
+            # off-roster clade is *meant* to read as its nearest roster
+            # ancestor -- on this tree 20C's root is labelled 20A -- because
+            # that is the founder its reversion filter used.  Checking the
+            # superset would assert the opposite of the intended behaviour.
+            clades_tsv = os.path.join(
+                output_dir, "mat/whole", unit, "clades.tsv"
+            )
+            if os.path.exists(clades_tsv) and unit in founder_clades:
+                roots = pd.read_csv(clades_tsv, sep="\t")
+                by_child = dict(zip(table_df["child_name"], table_df["clade"]))
+                for raw_clade, node in zip(roots["clade"], roots["root_id"]):
+                    clade = clade_code(raw_clade)
+                    if clade is None or clade not in founder_clades[unit]:
+                        continue
+                    if node in by_child:
+                        root_checks += 1
+                        if by_child[node] != clade:
+                            differences.append(
+                                f"{label}: {clade}'s root node {node} is a row "
+                                f"labelled {by_child[node]!r}"
+                            )
+
+            pair = table_df.groupby(["parent_name", "child_name"])[
+                "clade"
+            ].nunique()
+            xclade += int((pair > 1).sum())
+            grp = table_df.groupby(["clade", "parent", "child"]).size()
+            repeated += int((grp - 1)[grp > 1].sum())
+
+    # Criterion 6, third part: no roster clade may vanish from a unit.
+    #
+    # The root check above cannot see this.  A clade whose MAT annotation sits
+    # on the wrong node still *has* a root, that root's row still carries its
+    # own clade, and the clade can still be absent from the corpus entirely.
+    # On the public v14 tree `21F (Iota)` is annotated on a 3-leaf node four
+    # branches below the 37,650-leaf node whose leaf set is exactly 21F's, so
+    # every real 21F branch resolved to 20C and 21F had zero rows in all six
+    # genes while every check here stayed green.
+    #
+    # Checked per unit over the union of its genes, not per (gene, unit): on a
+    # small tree a clade can legitimately carry no branch with a mutation in
+    # one gene's slice -- on this fixture S and E carry 20A alone, and 19A and
+    # 19B arrive only through ORF1ab and ORF1b.
+    vanish_checks = 0
+    for unit, seen in sorted(seen_by_unit.items()):
+        clades_tsv = os.path.join(output_dir, "mat", "whole", unit, "clades.tsv")
+        if not (os.path.exists(clades_tsv) and unit in founder_clades):
+            continue
+        annotated = {
+            code
+            for code in (
+                clade_code(c)
+                for c in pd.read_csv(clades_tsv, sep="\t")["clade"]
+            )
+            if code
+        }
+        expected = annotated & founder_clades[unit]
+        if not expected:
+            continue
+        vanish_checks += 1
+        vanished = sorted(expected - seen)
+        if vanished:
+            differences.append(
+                f"{unit or 'full tree'}: roster clade(s) {vanished} have a "
+                f"root in {os.path.relpath(clades_tsv, output_dir)} but no row "
+                f"in any gene's all_pcps.csv.gz -- a clade the unit's tree "
+                f"carries cannot have an empty PCP corpus"
+            )
+
+    if not checked:
+        return differences, ""
+    summary = (
+        f"{checked} (unit, gene) table(s); child_name unique in every one; "
+        f"per-clade tier absent; dasm-ready and curation report present; "
+        f"every clade has a founder in {founder_checks} table(s), "
+        f"{root_checks} clade-root row(s) carry their own clade"
+        f"{' -- VACUOUS on this tree, no roster clade root survives as a PCP' if not root_checks else ''}; "
+        f"no roster clade vanishes in {vanish_checks} unit(s)"
+        f"{' -- VACUOUS, no unit had both a clade table and a roster' if not vanish_checks else ''}; "
+        f"{xclade} cross-clade pair(s), {repeated} repeated in-clade row(s) "
+        f"(both expected to be 0 on this tree)"
+    )
+    return differences, summary
+
+
+def validate_whole_unit_trees(output_dir):
+    """Each unit's whole tree holds exactly the samples its clades do (#169).
+
+    The whole tree is what makes a shared branch appear once instead of once
+    per clade, and what the withheld set is projected into. Both properties
+    rest on it being the union of the unit's own per-clade sample lists and on
+    its clade table naming roots in *its* namespace, so those are what this
+    asserts -- against the clade lists on disk rather than against a recomputed
+    date filter, since a second filter here could drift from the one the
+    pipeline ran.
+
+    The clade table is a superset of the roster, not a match: ``matUtils``
+    annotates every clade the tree carries, including ones ``max_clades`` or
+    ``clades_to_exclude`` left out (4 Nextstrain clades against a 3-clade
+    roster here, 58 against 56 on the public tree). Checking containment the
+    other way -- every roster clade has a root -- is the direction that
+    matters, because that is what a consumer looks up.
+    """
+    differences = []
+    root = os.path.join(output_dir, "mat", "whole")
+    if not os.path.isdir(root):
+        return ["mat/whole/ is missing: no whole-tree extraction ran"], ""
+
+    clade_dir = os.path.join(output_dir, "mat", "clades")
+    units = [""] + sorted(
+        d for d in os.listdir(root)
+        if d.startswith("upto_") and os.path.isdir(os.path.join(root, d))
+    )
+    checked = []
+    for unit in units:
+        sub = os.path.join(root, unit)
+        label = unit or "full tree"
+        paths = {n: os.path.join(sub, n) for n in
+                 ("samples.txt", "tree.pb", "clades.tsv")}
+        missing = [n for n, q in paths.items() if not os.path.exists(q)]
+        if missing:
+            differences.append(f"{label}: mat/whole is missing {missing}")
+            continue
+
+        with open(paths["samples.txt"]) as fh:
+            union = {l.strip() for l in fh if l.strip()}
+        src = os.path.join(clade_dir, unit)
+        lists = sorted(glob.glob(os.path.join(src, "*_samples.txt")))
+        if not lists:
+            differences.append(f"{label}: no per-clade sample lists under {src}")
+            continue
+        expected = set()
+        for q in lists:
+            with open(q) as fh:
+                expected |= {l.strip() for l in fh if l.strip()}
+        if union != expected:
+            differences.append(
+                f"{label}: mat/whole/samples.txt is not the union of its "
+                f"{len(lists)} clade lists "
+                f"({len(union - expected)} extra, {len(expected - union)} missing)"
+            )
+
+        roster = {os.path.basename(q)[: -len("_samples.txt")] for q in lists}
+        annotated = set()
+        with open(paths["clades.tsv"]) as fh:
+            header = fh.readline()
+            if not header.startswith("clade\t"):
+                differences.append(
+                    f"{label}: clades.tsv header is {header.strip()!r}, "
+                    f"expected a 'clade' first column"
+                )
+            for line in fh:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) >= 2 and parts[1]:
+                    code = clade_code(parts[0])
+                    if code:
+                        annotated.add(code)
+        unrooted = roster - annotated
+        if unrooted:
+            differences.append(
+                f"{label}: roster clade(s) {sorted(unrooted)} have no annotated "
+                f"root in mat/whole/clades.tsv"
+            )
+        checked.append(f"{label}: {len(union)} samples over {len(roster)} clade(s)")
+
+    # A cutoff at or past the tree's last leaf must reproduce the full tree
+    # exactly, the same construction guarantee the counting chain already
+    # carries -- and it is the only check here that would catch a
+    # non-deterministic extraction.
+    degenerate = 0
+    with open(os.path.join(root, "samples.txt")) as fh:
+        full_samples = {l.strip() for l in fh if l.strip()}
+    for unit in units[1:]:
+        with open(os.path.join(root, unit, "samples.txt")) as fh:
+            same_samples = {l.strip() for l in fh if l.strip()}
+        if same_samples != full_samples:
+            continue
+        degenerate += 1
+        for name in ("tree.pb", "clades.tsv"):
+            if not filecmp.cmp(
+                os.path.join(root, name), os.path.join(root, unit, name), shallow=False
+            ):
+                differences.append(
+                    f"{unit}: holds the full tree's samples but its {name} "
+                    f"differs byte-for-byte"
+                )
+
+    summary = (
+        f"{len(checked)} unit(s) -- " + "; ".join(checked)
+        + f"; {degenerate} degenerate unit(s) byte-equal the full tree"
+    )
+    return differences, summary
 
 
 def validate_subsample_arms(output_dir):
@@ -3295,12 +3689,14 @@ def main():
     rtt_diffs, rtt_summary = validate_root_to_tip_cloud(output_dir)
     cutoff_diffs, cutoff_summary = validate_cutoff_pcps(output_dir)
     arm_diffs, arm_summary = validate_subsample_arms(output_dir)
+    whole_diffs, whole_summary = validate_whole_unit_trees(output_dir)
+    wpcp_diffs, wpcp_summary = validate_whole_pcps(output_dir)
     differences += (
         site_mask_diffs + mut_mask_diffs + reversion_diffs + global_mask_diffs
         + orf1ab_diffs + orf1b_diffs + glm_syn_diffs + codon_bg_diffs + era_diffs
         + serving_diffs
         + censor_diffs + nt_mask_diffs + superset_diffs + gzip_diffs
-        + rtt_diffs + cutoff_diffs + arm_diffs
+        + rtt_diffs + cutoff_diffs + arm_diffs + whole_diffs + wpcp_diffs
     )
 
     if differences:
@@ -3357,6 +3753,10 @@ def main():
             print(f"  - Date-cutoff PCPs: {cutoff_summary}")
         if arm_summary:
             print(f"  - Clade-subsampling arms: {arm_summary}")
+        if whole_summary:
+            print(f"  - Whole-unit trees: {whole_summary}")
+        if wpcp_summary:
+            print(f"  - Whole-unit PCPs: {wpcp_summary}")
         sys.exit(0)
 
 

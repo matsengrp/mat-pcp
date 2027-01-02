@@ -122,17 +122,8 @@
       "has_in_train": true,
       "n_train": 7,
       "n_val": 1,
-      "checksum": "5e538bd088e676b485a11a04745221e9"
-    },
-    "per_clade_files": [
-      "19A_pcps_dasm_ready.csv.gz",
-      "19B_pcps_dasm_ready.csv.gz",
-      "20A_pcps_dasm_ready.csv.gz"
-    ],
-    "per_clade_checksums": {
-      "19A_pcps_dasm_ready": "28d909850eeea0e7c831355f5e9d2bd2",
-      "19B_pcps_dasm_ready": "28d909850eeea0e7c831355f5e9d2bd2",
-      "20A_pcps_dasm_ready": "798c9c20556866ee9eb43bddc352e47f"
+      "checksum": "52da793334d6441fc380a5a560ed4d4c",
+      "content_checksum": "cf132e1befe389a11eaadef5658e482c"
     }
   },
   "aamut_fitness_summary": {

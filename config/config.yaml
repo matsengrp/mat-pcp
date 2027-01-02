@@ -192,6 +192,20 @@ pcp_genes:
 pcp_gene_cds_blocks:
   ORF1b: [[13442, 13468], [13468, 21552]]   # nsp12-nsp16; 8112 nt = 2704 codons
 
+# Each PCP gene's CDS length in nucleotides, summed over its blocks. This is
+# derived information -- the GTF and pcp_gene_cds_blocks already determine it --
+# and it is restated here only because `extract_pcps_whole` needs it to size
+# `mem_mb` at DAG time, before the GTF that would answer the question exists as
+# a file. `pcp_from_tree.py` re-derives the length from the resolved blocks and
+# fails if it disagrees, so the two cannot drift silently.
+pcp_gene_nt:
+  S: 3819
+  ORF1a: 13215
+  ORF1b: 8112
+  M: 666
+  N: 1257
+  E: 225
+
 # PCP gene -> the aamut_fitness gene it is validated against, plus the codon
 # offset. ORF1a is absent from aamut_fitness (aamutfit.get_coding drops it), so
 # through v8 its validation compared against zero rows and reported success
