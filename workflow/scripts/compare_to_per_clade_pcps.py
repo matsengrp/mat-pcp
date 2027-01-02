@@ -119,7 +119,8 @@ def main():
 
     tot = dict(matched=0, equal=0, collapse=0, chain=0, unmatched_whole=0,
                unmatched_clade=0, unexplained=0, w_key_no_peer=0,
-               c_key_no_peer=0, w_rows=0, c_rows=0)
+               c_key_no_peer=0, w_rows=0, c_rows=0,
+               w_rows_matched=0, c_rows_matched=0)
     unexplained = []
 
     for clade in clades:
@@ -185,6 +186,12 @@ def main():
             if clist is None:
                 continue
             tot["matched"] += 1
+            # matched/equal/collapse/chain count KEYS; these count the ROWS
+            # behind them. A chain key holds more than one row on at least one
+            # side, so the two are not interchangeable and mixing them in one
+            # accounting leaves rows unattributed.
+            tot["w_rows_matched"] += len(wlist)
+            tot["c_rows_matched"] += len(clist)
             if len(wlist) > 1 or len(clist) > 1:
                 # A chain: one side kept branches the other merged. The merged
                 # branch ends where the deepest kept one ends, so *some* row on
@@ -239,7 +246,20 @@ def main():
     print(f"  per-clade rows with no leaf-set key   {tot['unmatched_clade']:,}")
     print(f"  whole-tree rows keyed, no counterpart {tot['w_key_no_peer']:,}")
     print(f"  per-clade rows keyed, no counterpart  {tot['c_key_no_peer']:,}")
-    print(f"  rows read: whole {tot['w_rows']:,} / per-clade {tot['c_rows']:,}")
+    print()
+    print("  row accounting (the counts above are keys, not rows)")
+    for side, matched, unkeyed, no_peer, total in (
+        ("whole    ", tot["w_rows_matched"], tot["unmatched_whole"],
+         tot["w_key_no_peer"], tot["w_rows"]),
+        ("per-clade", tot["c_rows_matched"], tot["unmatched_clade"],
+         tot["c_key_no_peer"], tot["c_rows"]),
+    ):
+        got = matched + unkeyed + no_peer
+        mark = "ok" if got == total else f"UNATTRIBUTED {total - got:,}"
+        print(f"    {side} {matched:>10,} on matched keys"
+              f" + {unkeyed:>7,} unkeyed"
+              f" + {no_peer:>7,} keyed but unpaired"
+              f" = {got:>10,} of {total:,}  [{mark}]")
     if unexplained:
         print(f"  first unexplained: {unexplained[:3]}")
     return 1 if tot["unexplained"] else 0

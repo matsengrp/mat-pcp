@@ -77,8 +77,12 @@ def describe(tag, path):
           f"   of which namespace collisions: {collisions:,}")
     print(f"  cross-clade pairs     [c3]    {cross_clade:>12,}"
           f"   widest spans {widest} clades")
+    # A header-only table is a real input here -- a gene can have no branch
+    # passing QC at an early cutoff -- so guard the shares rather than dividing
+    # by a row count that may be zero.
+    share = f"{100 * within_rows / rows:.1f}%" if rows else "n/a, 0 rows"
     print(f"  within-clade recurrence [c4]  {within_rows:>12,}"
-          f"   over {len(within):,} pairs ({100 * within_rows / rows:.1f}%)")
+          f"   over {len(within):,} pairs ({share})")
     return rows, pair_size
 
 
@@ -100,9 +104,10 @@ def main():
     print("\n  multiset difference of (parent, child)")
     print(f"    duplicate copies removed    {only_old:>12,}")
     print(f"    rows added by re-resolution {only_new:>12,}")
+    pct = f", {100 * delta / old_rows:+.2f}%" if old_rows else ""
     print(f"  row count        [c5]  {old_rows:,} -> {new_rows:,}"
-          f"  ({delta:+,}, {100 * delta / old_rows:+.2f}%)")
-    if only_old:
+          f"  ({delta:+,}{pct})")
+    if only_old and old_rows:
         print(f"  duplication was {100 * only_old / old_rows:.3f}%"
               " of the per-clade corpus")
 
