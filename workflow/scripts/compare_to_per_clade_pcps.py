@@ -186,27 +186,41 @@ def main():
                 continue
             tot["matched"] += 1
             if len(wlist) > 1 or len(clist) > 1:
-                n_ch += 1
+                # A chain: one side kept branches the other merged. The merged
+                # branch ends where the deepest kept one ends, so *some* row on
+                # this key must share its child sequence. Checking that is what
+                # makes "chain" an explanation rather than a bucket to drop
+                # things in -- without it a chain key could hide any difference.
+                w_children = {seq[1] for _, seq in wlist}
+                c_children = {seq[1] for _, seq in clist}
+                if w_children & c_children:
+                    n_ch += 1
+                else:
+                    n_un += 1
+                    if len(unexplained) < 20:
+                        unexplained.append((clade, k, "chain, no shared child"))
                 continue
             (_, wseq), (_, cseq) = wlist[0], clist[0]
             if wseq == cseq:
                 n_eq += 1
             else:
-                # Collapse is the explanation exactly when one side merged
-                # branches the other kept: the clade subtree's branch spans a
-                # run of whole-tree ancestry that carried no clade leaf of its
-                # own, so the whole tree has ancestors above this node whose
-                # restricted leaf set is the same. That is what `chain` above
-                # catches when both survive the filters; here one side's
-                # intermediate branches were filtered out, so check the lengths
-                # instead -- a merged parent differs from an unmerged one only
-                # by carrying more mutations.
-                if len(wseq[0]) == len(cseq[0]) == len(wseq[1]) == len(cseq[1]):
+                # One node on each side, different sequences. Collapse explains
+                # this only when the clade subtree merged a run whose
+                # intermediate branches the whole-tree table filtered out: the
+                # merged branch then ends on the same child and starts higher,
+                # so the CHILD must agree and only the parent may differ.
+                #
+                # Do NOT test that the four sequences have equal length. They
+                # are fixed-length gene slices, so that holds for every row of
+                # every table and the test can never fail -- an earlier
+                # revision used it and reported "0 unexplained" as a constant.
+                # A single substituted base in a child sequence passed it.
+                if wseq[1] == cseq[1] and wseq[0] != cseq[0]:
                     n_col += 1
                 else:
                     n_un += 1
                     if len(unexplained) < 20:
-                        unexplained.append((clade, k))
+                        unexplained.append((clade, k, "child sequences differ"))
         tot["equal"] += n_eq
         tot["collapse"] += n_col
         tot["chain"] += n_ch
