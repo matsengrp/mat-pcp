@@ -2311,6 +2311,7 @@ def validate_whole_pcps(output_dir):
     checked = 0
     xclade = repeated = 0
     founder_checks = root_checks = 0
+    seen_by_unit = {}
     for gene in sorted(os.listdir(pcp_root)):
         gdir = os.path.join(pcp_root, gene)
         if not os.path.isdir(gdir):
@@ -2338,6 +2339,10 @@ def validate_whole_pcps(output_dir):
                     f"{label}: all_pcps.csv.gz has no clade column"
                 )
                 continue
+
+            seen_by_unit.setdefault(unit, set()).update(
+                table_df["clade"].unique()
+            )
 
             n_dup = int(table_df["child_name"].duplicated().sum())
             if n_dup:
@@ -2399,6 +2404,46 @@ def validate_whole_pcps(output_dir):
             grp = table_df.groupby(["clade", "parent", "child"]).size()
             repeated += int((grp - 1)[grp > 1].sum())
 
+    # Criterion 6, third part: no roster clade may vanish from a unit.
+    #
+    # The root check above cannot see this.  A clade whose MAT annotation sits
+    # on the wrong node still *has* a root, that root's row still carries its
+    # own clade, and the clade can still be absent from the corpus entirely.
+    # On the public v14 tree `21F (Iota)` is annotated on a 3-leaf node four
+    # branches below the 37,650-leaf node whose leaf set is exactly 21F's, so
+    # every real 21F branch resolved to 20C and 21F had zero rows in all six
+    # genes while every check here stayed green.
+    #
+    # Checked per unit over the union of its genes, not per (gene, unit): on a
+    # small tree a clade can legitimately carry no branch with a mutation in
+    # one gene's slice -- on this fixture S and E carry 20A alone, and 19A and
+    # 19B arrive only through ORF1ab and ORF1b.
+    vanish_checks = 0
+    for unit, seen in sorted(seen_by_unit.items()):
+        clades_tsv = os.path.join(output_dir, "mat", "whole", unit, "clades.tsv")
+        if not (os.path.exists(clades_tsv) and unit in founder_clades):
+            continue
+        annotated = {
+            code
+            for code in (
+                clade_code(c)
+                for c in pd.read_csv(clades_tsv, sep="\t")["clade"]
+            )
+            if code
+        }
+        expected = annotated & founder_clades[unit]
+        if not expected:
+            continue
+        vanish_checks += 1
+        vanished = sorted(expected - seen)
+        if vanished:
+            differences.append(
+                f"{unit or 'full tree'}: roster clade(s) {vanished} have a "
+                f"root in {os.path.relpath(clades_tsv, output_dir)} but no row "
+                f"in any gene's all_pcps.csv.gz -- a clade the unit's tree "
+                f"carries cannot have an empty PCP corpus"
+            )
+
     if not checked:
         return differences, ""
     summary = (
@@ -2407,6 +2452,8 @@ def validate_whole_pcps(output_dir):
         f"every clade has a founder in {founder_checks} table(s), "
         f"{root_checks} clade-root row(s) carry their own clade"
         f"{' -- VACUOUS on this tree, no roster clade root survives as a PCP' if not root_checks else ''}; "
+        f"no roster clade vanishes in {vanish_checks} unit(s)"
+        f"{' -- VACUOUS, no unit had both a clade table and a roster' if not vanish_checks else ''}; "
         f"{xclade} cross-clade pair(s), {repeated} repeated in-clade row(s) "
         f"(both expected to be 0 on this tree)"
     )
