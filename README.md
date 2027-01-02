@@ -769,6 +769,22 @@ pixi run snakemake -j 4 --use-conda --configfile config/config_test_data.yaml
 pixi run python workflow/scripts/validate_test.py
 ```
 
+### Standalone checks that need a production tree
+
+Three scripts under `workflow/scripts/` are run by hand rather than by the
+pipeline, because the test tree is too small to give them an answer. They take
+Newick and CSV paths on the command line; `--help` has the arguments.
+
+| script | question | why not on test data |
+|---|---|---|
+| `verify_withholding.py` | does projecting the withheld set into a cutoff tree leave any root-to-target branch in training? | the test tree has no single-child node, so every projection is trivially one-to-one |
+| `compare_to_per_clade_pcps.py` | is every sequence difference between a whole-tree table and a v13 per-clade one explained by collapse? | no branch there is collapsed, so all 8 spike rows match with sequences equal |
+| `measure_pcp_duplication.py` | how many rows did the per-clade extraction duplicate? | every shared backbone branch is dropped as `identical_slice` first, so the count is 0 whether or not the fix works |
+
+Newick must be written from the same `.pb` the table came from: re-extracting
+renumbers nodes, and `matUtils extract -C` ignores `-s`, so a cutoff tree is
+written as a `.pb` first and annotated in a second call against that file.
+
 The validation checks:
 - Total number of PCPs extracted
 - Number of clades processed

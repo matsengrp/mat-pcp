@@ -118,7 +118,8 @@ def main():
     log(f"  {w_n:,} nodes")
 
     tot = dict(matched=0, equal=0, collapse=0, chain=0, unmatched_whole=0,
-               unmatched_clade=0, unexplained=0)
+               unmatched_clade=0, unexplained=0, w_key_no_peer=0,
+               c_key_no_peer=0, w_rows=0, c_rows=0)
     unexplained = []
 
     for clade in clades:
@@ -166,6 +167,18 @@ def main():
             else:
                 tot["unmatched_clade"] += 1
 
+        tot["w_rows"] += len(w_rows)
+        tot["c_rows"] += len(c_rows)
+        # A key on one side with no counterpart on the other is not a failure,
+        # but it has to be counted: without it the row totals do not close and
+        # a whole class of difference could hide in the gap.
+        for k, wlist in w_by_key.items():
+            if k not in c_by_key:
+                tot["w_key_no_peer"] += len(wlist)
+        for k, clist in c_by_key.items():
+            if k not in w_by_key:
+                tot["c_key_no_peer"] += len(clist)
+
         n_eq = n_col = n_ch = n_un = 0
         for k, wlist in w_by_key.items():
             clist = c_by_key.get(k)
@@ -210,6 +223,9 @@ def main():
     print(f"    UNEXPLAINED (must be 0)             {tot['unexplained']:,}")
     print(f"  whole-tree rows with no leaf-set key  {tot['unmatched_whole']:,}")
     print(f"  per-clade rows with no leaf-set key   {tot['unmatched_clade']:,}")
+    print(f"  whole-tree rows keyed, no counterpart {tot['w_key_no_peer']:,}")
+    print(f"  per-clade rows keyed, no counterpart  {tot['c_key_no_peer']:,}")
+    print(f"  rows read: whole {tot['w_rows']:,} / per-clade {tot['c_rows']:,}")
     if unexplained:
         print(f"  first unexplained: {unexplained[:3]}")
     return 1 if tot["unexplained"] else 0
