@@ -88,6 +88,14 @@ pcp_genes:
   - ORF1ab
   - E
 
+# Each PCP gene's CDS length. The Snakefile requires this to name exactly the
+# genes in pcp_genes, so it is needed even though this config's CI step stops at
+# mat/clade_counts.csv and never extracts a PCP: the check runs at parse time.
+pcp_gene_nt:
+  S: 3819
+  ORF1ab: 21288
+  E: 225
+
 # PCP branch QC reuses the shared Mutation-Counting keys (max_nt_mutations /
 # max_reversions_to_ref / max_reversions_to_clade_founder), applied to CODING
 # mutations only; noncoding mutations are excluded from quality criteria but
